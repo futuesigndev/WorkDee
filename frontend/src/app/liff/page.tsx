@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react"
 import Script from "next/script"
+import { stateTarget } from "@/lib/liff-state"
 
 /**
  * The endpoint URL itself: `https://<host>/liff`.
@@ -28,33 +29,6 @@ type Stage = "loading" | "hint" | "error"
 type LiffSdk = { init: (config: { liffId: string }) => Promise<void> }
 
 const readLiff = (): LiffSdk | undefined => (window as unknown as { liff?: LiffSdk }).liff
-
-/**
- * The URL that `liff.state` asks for, or `null` when there is nothing to forward to.
- *
- * LINE sends the requested path relative to the endpoint URL (the SDK does the same merge: endpoint
- * path + state path), so `/checkin` on this page means `/liff/checkin`. Only a same-origin path is
- * accepted, and the other query parameters LINE added (`liff.referrer`, `access_token`, …) are kept,
- * because dropping them would break the very initialisation this page exists for.
- */
-export function stateTarget(rawState: string, href: string): string | null {
-  if (!rawState.startsWith("/") || rawState.startsWith("//")) return null
-  try {
-    const here = new URL(href)
-    const state = new URL(rawState, here.origin)
-    if (state.origin !== here.origin) return null
-    const basePath = here.pathname.replace(/\/+$/, "")
-    const target = new URL(`${basePath}${state.pathname}${state.search}${state.hash}`, here.origin)
-    const params = new URLSearchParams(here.search)
-    params.delete("liff.state")
-    params.forEach((value, key) => {
-      if (!target.searchParams.has(key)) target.searchParams.append(key, value)
-    })
-    return target.toString()
-  } catch {
-    return null
-  }
-}
 
 export default function LiffEntryPage() {
   const [stage, setStage] = useState<Stage>("loading")
