@@ -373,6 +373,7 @@ class LeaveMailItem(Base):
     __tablename__ = "leave_mail_items"
     __table_args__ = (
         Index("ix_leave_mail_items_kind_date_from", "kind", "date_from"),
+        Index("ix_leave_mail_items_type_code_date_from", "leave_type_code", "date_from"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -385,11 +386,17 @@ class LeaveMailItem(Base):
     employee_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     document_no: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     leave_type_text: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # Task 078: derived, queryable report fields. The `*_text` columns above stay the source of truth;
+    # `leave_type_code` is the leading `-NN` of the Bplus type text and `qty_value`/`qty_unit` are the
+    # numeric quantity and its unit as sent. All three are nullable and left NULL when unparseable.
+    leave_type_code: Mapped[str | None] = mapped_column(String(8), nullable=True)
     date_from: Mapped[date | None] = mapped_column(Date, nullable=True)
     date_to: Mapped[date | None] = mapped_column(Date, nullable=True)
     time_from: Mapped[time | None] = mapped_column(Time, nullable=True)
     time_to: Mapped[time | None] = mapped_column(Time, nullable=True)
     qty_text: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    qty_value: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    qty_unit: Mapped[str | None] = mapped_column(String(16), nullable=True)
     approver_employee_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     endorsee_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     result_status_text: Mapped[str | None] = mapped_column(String(200), nullable=True)

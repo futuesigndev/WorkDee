@@ -36,11 +36,12 @@ import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from email.header import decode_header, make_header
 from html.parser import HTMLParser
 from typing import Any, Callable, Iterable, Protocol
 
-from sqlalchemy import select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -215,6 +216,72 @@ def parse_time_range(value: str) -> tuple[time | None, time | None]:
             return None
 
     return to_time(*matches[0]), to_time(*matches[-1])
+
+
+# ─── Report fields (task 078) ─────────────────────────────────────────────────────────────────────
+# Two pure functions derive queryable report fields from the text the mail carried. The type code is the
+# leading `-NN` of the Bplus text — **never** a list of the eight types in code, so a ninth type works
+# without a change. The quantity is the first number and the unit word exactly as sent. `leave_cards.
+# leave_type_label` and `quantity_label` are untouched: they keep rendering the original text.
+
+_THAI_TO_ARABIC = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
+_LEADING_CODE_RE = re.compile(r"^\s*-\s*([0-9]+)")
+# The number first (with an optional sign and an optional comma/thousands group), then optionally the unit
+# word as sent — the unit may not start with a digit, a space or the very punctuation a number uses.
+_QUANTITY_RE = re.compile(r"^\s*([+-]?[0-9][0-9.,]*)(?:\s*([^\s0-9.,][^\s0-9]*))?")
+
+
+def parse_leave_type_code(text: str | None) -> str | None:
+    """The digits right after the leading `-`, e.g. `-05ป่วย…` -> `"05"`. `None` when absent.
+
+    Kept as a string so a leading zero survives (`"07"`, never `7`). Thai digits are accepted.
+    """
+    if not text:
+        return None
+    m = _LEADING_CODE_RE.match(str(text).translate(_THAI_TO_ARABIC))
+    return m.group(1) if m else None
+
+
+def _quantity_number(token: str) -> Decimal | None:
+    token = token.strip()
+    if not token:
+        return None
+    if "." in token and "," in token:
+        token = token.replace(",", "")            # the comma is a thousands separator
+    elif "," in token:
+        parts = token.split(",")
+        if len(parts) == 2 and 1 <= len(parts[1]) <= 2:
+            token = f"{parts[0]}.{parts[1]}"      # the comma is the decimal mark (`1,5` -> `1.5`)
+        else:
+            token = token.replace(",", "")        # a three-digit group: thousands
+    try:
+        return Decimal(token)
+    except InvalidOperation:
+        return None
+
+
+def parse_quantity(text: str | None) -> tuple[Decimal | None, str | None]:
+    """The first number and the unit word as sent, e.g. `"1.00 วัน Day"` -> `(Decimal("1.00"), "วัน")`.
+
+    Thai digits, a comma decimal mark and a bilingual tail are accepted. A missing number **or** a missing
+    unit yields `None` for that part; a value with two numbers (`1.00 วัน 4.00 ชม.`) keeps the first pair.
+    """
+    if not text:
+        return None, None
+    m = _QUANTITY_RE.match(str(text).translate(_THAI_TO_ARABIC))
+    if not m:
+        return None, None
+    unit = (m.group(2) or "").strip()
+    return _quantity_number(m.group(1)), (unit or None)
+
+
+def _report_field_unparsed(parsed: ParsedMail) -> bool:
+    """True when a non-empty source text produced no report value (task 078). Count only."""
+    if parsed.leave_type_text and parse_leave_type_code(parsed.leave_type_text) is None:
+        return True
+    if parsed.qty_text and parse_quantity(parsed.qty_text)[0] is None:
+        return True
+    return False
 
 
 # ─── HTML / body extraction (stdlib html.parser only) ─────────────────────────────────────────────
@@ -431,7 +498,10 @@ def message_key(parsed: ParsedMail, *, uid: int | None, uidvalidity: int | None,
 
 def item_values(parsed: ParsedMail, *, uid: int | None, uidvalidity: int | None,
                 folder: str) -> dict[str, Any]:
-    """The DB row for one parsed mail."""
+    """The DB row for one parsed mail. The three report fields (task 078) are derived from the text the
+    mail carried; they stay `NULL` when the text cannot be parsed, and the `*_text` columns remain the
+    source of truth."""
+    qty_value, qty_unit = parse_quantity(parsed.qty_text)
     return {
         "message_id": message_key(parsed, uid=uid, uidvalidity=uidvalidity, folder=folder),
         "imap_uid": uid,
@@ -442,11 +512,14 @@ def item_values(parsed: ParsedMail, *, uid: int | None, uidvalidity: int | None,
         "employee_name": parsed.employee_name,
         "document_no": parsed.document_no,
         "leave_type_text": parsed.leave_type_text,
+        "leave_type_code": parse_leave_type_code(parsed.leave_type_text),
         "date_from": parsed.date_from,
         "date_to": parsed.date_to,
         "time_from": parsed.time_from,
         "time_to": parsed.time_to,
         "qty_text": parsed.qty_text,
+        "qty_value": qty_value,
+        "qty_unit": qty_unit,
         "approver_employee_id": parsed.approver_employee_id,
         "endorsee_name": parsed.endorsee_name,
         "result_status_text": parsed.result_status_text,
@@ -980,6 +1053,8 @@ def _empty_counts() -> dict[str, Any]:
         # Task 072: payslips have their own counters so nothing about the leave numbers moves.
         "payslips": 0,
         "payslips_inserted": 0,
+        # Task 078: how many stored items had a report field that could not be parsed (count only).
+        "unparsed_fields": 0,
         "by_kind": {k: 0 for k in STORE_KINDS},
         "by_parse_status": {k: 0 for k in PARSE_STATUSES},
         "payslip_by_parse_status": {k: 0 for k in PARSE_STATUSES},
@@ -990,6 +1065,8 @@ def _bump(counts: dict[str, Any], parsed: ParsedMail) -> None:
     counts["processed"] += 1
     counts["by_kind"][parsed.kind] = counts["by_kind"].get(parsed.kind, 0) + 1
     counts["by_parse_status"][parsed.parse_status] = counts["by_parse_status"].get(parsed.parse_status, 0) + 1
+    if _report_field_unparsed(parsed):
+        counts["unparsed_fields"] = counts.get("unparsed_fields", 0) + 1
 
 
 def _in_backfill_window(mail_date: datetime | None, cutoff_day: date) -> bool:
@@ -1141,6 +1218,51 @@ def dry_run(source: MailSource, *, folder: str, sender: str) -> dict[str, Any]:
     counts["seen_flags_changed"] = len(changed)
     counts["exit_code"] = 0
     return counts
+
+
+# ─── Backfill report fields (task 078) ────────────────────────────────────────────────────────────
+
+async def _report_fields_left_null(db: AsyncSession) -> int:
+    stmt = select(func.count()).select_from(LeaveMailItem).where(
+        or_(and_(LeaveMailItem.leave_type_code.is_(None), LeaveMailItem.leave_type_text.is_not(None)),
+            and_(LeaveMailItem.qty_value.is_(None), LeaveMailItem.qty_text.is_not(None))))
+    return int(await db.scalar(stmt) or 0)
+
+
+async def backfill_report_fields(db: AsyncSession) -> dict[str, int]:
+    """Fill `leave_type_code`/`qty_value`/`qty_unit` for stored rows where they are `NULL` (task 078).
+
+    A plain UPDATE of `NULL` columns only — it never overwrites a value that is already there, so a
+    concurrent poller run and a second backfill are both safe. A row whose source text is empty stays
+    `NULL`; a row whose text cannot be parsed is counted in `left_null` and stays `NULL`. Counts only.
+    """
+    rows = (await db.execute(select(LeaveMailItem).where(
+        or_(and_(LeaveMailItem.leave_type_code.is_(None),
+                 LeaveMailItem.leave_type_text.is_not(None)),
+            and_(LeaveMailItem.qty_value.is_(None), LeaveMailItem.qty_text.is_not(None)),
+            and_(LeaveMailItem.qty_unit.is_(None), LeaveMailItem.qty_text.is_not(None)))))).scalars().all()
+    seen = len(rows)
+    filled = 0
+    for row in rows:
+        changed = False
+        if row.leave_type_code is None and row.leave_type_text:
+            code = parse_leave_type_code(row.leave_type_text)
+            if code:
+                row.leave_type_code = code
+                changed = True
+        if row.qty_text:
+            value, unit = parse_quantity(row.qty_text)
+            if row.qty_value is None and value is not None:
+                row.qty_value = value
+                changed = True
+            if row.qty_unit is None and unit is not None:
+                row.qty_unit = unit
+                changed = True
+        if changed:
+            filled += 1
+    await db.commit()
+    left_null = await _report_fields_left_null(db)
+    return {"seen": seen, "filled": filled, "left_null": left_null}
 
 
 # ─── LINE notices (task 070) ──────────────────────────────────────────────────────────────────────
@@ -1873,6 +1995,7 @@ def _print_summary(counts: dict[str, Any]) -> None:
     print("  uidvalidity:", counts.get("uidvalidity"))
     print("  processed:", counts.get("processed"), "inserted:", counts.get("inserted"),
           "other:", counts.get("other"))
+    print("  unparsed_fields:", counts.get("unparsed_fields", 0))
     print("  by_kind:", counts.get("by_kind"))
     print("  by_parse_status:", counts.get("by_parse_status"))
     if counts.get("payslips"):
@@ -1957,6 +2080,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pilot-history", metavar="N", default=None,
                         help="import the newest N (1-10) mails that involve the pilot allowlist and notify "
                              "them with a [ทดสอบ] prefix; requires LEAVE_NOTIFY_ONLY_EMPLOYEES")
+    parser.add_argument("--backfill-report-fields", action="store_true",
+                        help="fill leave_type_code/qty_value/qty_unit on stored rows where they are NULL "
+                             "(never overwrites a value); no mailbox contact, prints counts only")
     return parser
 
 
@@ -2069,10 +2195,26 @@ async def send_test_card(employee_id: str) -> list[tuple[str, str]]:
     return [(kind, outcome if kind in wanted else off_reasons[kind]) for kind in cards.ALL_KINDS]
 
 
+def _backfill_report_fields() -> int:
+    """`--backfill-report-fields`: DB-only, no mailbox, no config; safe to repeat (task 078)."""
+    async def go() -> dict[str, int]:
+        from app.database import AsyncSessionLocal
+        async with AsyncSessionLocal() as db:
+            return await backfill_report_fields(db)
+
+    counts = asyncio.run(go())
+    print("backfill report fields: rows seen", counts["seen"],
+          "/ filled", counts["filled"], "/ left NULL", counts["left_null"])
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args = build_parser().parse_args(argv)
 
+    # `--backfill-report-fields` touches only the database: no mailbox, no config check (task 078).
+    if args.backfill_report_fields:
+        return _backfill_report_fields()
     # `--send-test-notice` never touches the mailbox and writes nothing; the User runs it himself.
     if args.send_test_notice:
         return _send_test_notice(args.send_test_notice)

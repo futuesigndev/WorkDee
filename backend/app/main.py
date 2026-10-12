@@ -322,6 +322,49 @@ async def ensure_checkin_lookup_indexes(conn: AsyncConnection) -> list[str]:
     return created
 
 
+async def ensure_leave_report_columns(conn: AsyncConnection) -> list[str]:
+    """The three derived report columns of `leave_mail_items` (task 078).
+
+    Additive and idempotent: `create_all` builds a fresh table in the right shape, and an existing table
+    gets the columns through `ADD COLUMN IF NOT EXISTS`. Existing rows keep their data, with the new
+    columns left `NULL` (the poller's `--backfill-report-fields` fills them). Same SAVEPOINT-per-index
+    pattern as the other repairs: a failing index is one ERROR line and startup continues.
+    """
+    if not await _table_exists(conn, "leave_mail_items"):
+        return []
+
+    present = await _columns(conn, "leave_mail_items")
+    wanted = {
+        "leave_type_code": "VARCHAR(8)",
+        "qty_value": "NUMERIC(12, 2)",
+        "qty_unit": "VARCHAR(16)",
+    }
+    added: list[str] = []
+    for name, ddl_type in wanted.items():
+        if name in present:
+            continue
+        await conn.execute(text(
+            f'ALTER TABLE leave_mail_items ADD COLUMN IF NOT EXISTS "{name}" {ddl_type};'
+        ))
+        added.append(name)
+        logger.warning(
+            "leave_mail_items: added missing column '%s' (%s) — existing rows were kept",
+            name,
+            ddl_type,
+        )
+
+    try:
+        async with conn.begin_nested():
+            await conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_leave_mail_items_type_code_date_from "
+                "ON leave_mail_items (leave_type_code, date_from);"
+            ))
+    except Exception as exc:  # noqa: BLE001 - a missing index must not stop the server from booting
+        logger.error("could not create index ix_leave_mail_items_type_code_date_from: %s", exc)
+
+    return added
+
+
 async def ensure_schema() -> None:
     """Everything startup must do to the database, in order. Additive and idempotent."""
     async with engine.begin() as conn:
@@ -353,6 +396,9 @@ async def ensure_schema() -> None:
         # HR review columns and the two filter indexes of the records page (task 022).
         await ensure_checkin_review_columns(conn)
         await ensure_checkin_lookup_indexes(conn)
+
+        # The three derived report columns of leave_mail_items and their index (task 078).
+        await ensure_leave_report_columns(conn)
 
     async with AsyncSessionLocal() as db:
         await seed_data(db)
