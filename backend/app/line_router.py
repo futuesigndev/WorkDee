@@ -287,22 +287,54 @@ async def send_line_text_notification(line_user_id: str, text: str, db: AsyncSes
     friendship lookup runs first because LINE answers 200 and drops the message for a non-friend; then
     ``line_richmenu.push_text`` sends it. ``detail`` is a short, non-sensitive reason (a LINE HTTP status
     code, or the exception type) for the ``leave_notifications`` row — never a token, id or body.
+
+    Since task 074 it is a thin wrapper over :func:`_push_messages`, so the Flex sender and this one share
+    one send path (same friend check, same token lookup, same outcomes); its behaviour is unchanged.
     """
+    body = (text or "")[:MAX_NOTIFICATION_TEXT]
+    return await _push_messages(line_user_id, [{"type": "text", "text": body}], db)
+
+
+MAX_FLEX_MESSAGES = 5  # LINE's own limit for one push call
+
+
+async def _push_messages(line_user_id: str, messages: list[dict],
+                         db: AsyncSession) -> tuple[str, str | None]:
+    """The one send path: token → friendship → push → outcome vocabulary. Never logs a token or an id."""
+    if not messages:
+        return "skipped_no_recipient", None
     line_token = await line_channel_token(db)
     if not line_token:
         return "skipped_no_token", None
-    body = (text or "")[:MAX_NOTIFICATION_TEXT]
     try:
         profile_res = await line_richmenu.get_profile(line_token, line_user_id)
         if profile_res.status_code == 404:
             return "skipped_not_friend", "profile 404"
         profile_res.raise_for_status()
-        await line_richmenu.push_text(line_token, line_user_id, body)
+        await line_richmenu.push_messages(line_token, line_user_id, messages[:MAX_FLEX_MESSAGES])
         return "delivered", None
     except httpx.HTTPStatusError as exc:
         return "failed", f"HTTP {exc.response.status_code}"
     except Exception as exc:  # noqa: BLE001 - never surface the token or a response body
         return "failed", type(exc).__name__
+
+
+async def send_line_flex_notifications(line_user_id: str, payloads: list[tuple[str, dict]],
+                                       db: AsyncSession) -> tuple[str, str | None]:
+    """Push one or more Flex cards to one user **in a single call** (task 074); `(alt_text, contents)` each.
+
+    Same outcome vocabulary and the same send path as :func:`send_line_text_notification` — only the message
+    body differs. An empty payload list is ``skipped_no_recipient``; more than LINE's 5 messages are cut to 5.
+    """
+    messages = [{"type": "flex", "altText": (alt or "")[:MAX_NOTIFICATION_TEXT], "contents": contents}
+                for alt, contents in payloads if contents][:MAX_FLEX_MESSAGES]
+    return await _push_messages(line_user_id, messages, db)
+
+
+async def send_line_flex_notification(line_user_id: str, alt_text: str, contents: dict,
+                                      db: AsyncSession) -> tuple[str, str | None]:
+    """One Flex card to one user — the single-card form of :func:`send_line_flex_notifications`."""
+    return await send_line_flex_notifications(line_user_id, [(alt_text, contents)], db)
 
 
 @router.get("/line/status")

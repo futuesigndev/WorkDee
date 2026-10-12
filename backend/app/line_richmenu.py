@@ -730,6 +730,20 @@ async def push_text(token: str, line_user_id: str, text: str) -> None:
         res.raise_for_status()
 
 
+async def push_messages(token: str, line_user_id: str, messages: list[dict]) -> None:
+    """One push call carrying a list of messages (task 074: a Flex card, or a leave and a payslip card).
+
+    LINE allows up to 5 messages per push; the caller keeps the list within that limit.
+    """
+    async with _client() as client:
+        res = await client.post(
+            _api_url("/v2/bot/message/push"),
+            headers={**_auth(token), "Content-Type": "application/json"},
+            json={"to": line_user_id, "messages": messages},
+        )
+        res.raise_for_status()
+
+
 async def get_profile(token: str, line_user_id: str) -> httpx.Response:
     """The user's profile. The response is returned unraised so the caller can tell 404 (not a friend)."""
     async with _client() as client:

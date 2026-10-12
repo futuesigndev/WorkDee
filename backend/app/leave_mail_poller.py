@@ -45,6 +45,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app import leave_cards as cards
 from app.models import (LeaveMailItem, LeaveMailState, LeaveNotification, LineBinding,
                         PayslipMailItem, PayslipNotification)
 from app.photo_storage import BANGKOK_TZ
@@ -1151,6 +1152,18 @@ EVENTS = (EVENT_REQUEST, EVENT_RESULT, EVENT_CANCEL)
 # Task 072: the payslip phase has its own single event, and adds one outcome to 070's vocabulary.
 EVENT_PAYSLIP = "PAYSLIP_TO_EMPLOYEE"
 EVENT_PAYSLIP_SAME_PERIOD = "skipped_same_period"
+FLEX_FALLBACK_DETAIL = "flex_fallback_text"     # LINE refused the card: the plain text went out instead
+GROUPED_OVERFLOW_DETAIL = "grouped_overflow"   # the row was settled by a bubble that did not draw it
+MESSAGE_LIMIT_DETAIL = "message_limit"         # more bubbles than one push allows: kept for the next run
+
+
+def _row_detail(detail: str | None, tag: str | None) -> str | None:
+    """The pilot tag names the run; a more specific card-level detail always survives it."""
+    if detail in (FLEX_FALLBACK_DETAIL, GROUPED_OVERFLOW_DETAIL):
+        return detail
+    return tag or detail
+
+
 PAYSLIP_OUTCOMES = ("delivered", "skipped_not_friend", "skipped_not_bound", "skipped_no_token",
                     "skipped_no_recipient", "skipped_too_old", "failed", EVENT_PAYSLIP_SAME_PERIOD)
 # Sorting a payslip whose Date header is missing: oldest, so a dated sibling always wins the period's notice.
@@ -1277,177 +1290,349 @@ def _default_line_sender():
     return send_line_text_notification
 
 
-async def notify_once(db: AsyncSession, *, enabled: bool, max_age_hours: int, now: datetime,
-                      line_sender=None, dry_run: bool = False,
-                      only_employees: Iterable[str] = (), ignore_age: bool = False,
-                      text_prefix: str = "", detail_tag: str | None = None,
-                      item_ids: Iterable[Any] | None = None) -> dict[str, Any]:
-    """Send the leave notices still owed (or, in `dry_run`, count what it would send).
+def _default_flex_sender():
+    """The batch sender: one call, one or two cards (task 074)."""
+    from app.line_router import send_line_flex_notifications
 
-    Writes one `leave_notifications` row per notice (every outcome, including skips), each in its own
-    transaction. `enabled=false` sends nothing and records nothing.
+    return send_line_flex_notifications
 
-    Task 071 pilot switches: `only_employees` restricts the recipients handled (others are counted in
-    `outside_pilot` and get no row/LINE call); `ignore_age` drops the 48-hour window; `text_prefix`
-    prefixes the sent text; `detail_tag` overrides `outcome_detail`; `item_ids` restricts to those items.
+
+# ─── Grouped Flex cards (task 074) ─────────────────────────────────────────────────────────────────
+# One push per recipient per run, holding up to four bubbles — one per meaning (awaiting / results /
+# cancelled / payslip), each with its own title, colour and button. Bookkeeping stays **per item and event**:
+# every row of a bubble gets the same outcome and the same `attempts`, so a failed push leaves all of them
+# retryable and the next run rebuilds the bubbles.
+
+TEST_CARD_FALLBACK_LINK = "https://example.com/"     # only when no stored `link_url` exists at all
+
+
+def leave_card_row(item: LeaveMailItem, event: str) -> dict[str, Any]:
+    """One card row for one (item, event): what the item has, never a remark or a document number."""
+    row: dict[str, Any] = {
+        "kind": cards.KIND_AWAITING,
+        "name": None,
+        "type": cards.leave_type_label(item.leave_type_text),
+        "dates": cards.date_range_text(item.date_from, item.date_to),
+        "qty": cards.quantity_label(item.qty_text),
+        "approved": None,
+        "mail_date": item.mail_date,
+    }
+    if event == EVENT_REQUEST:
+        row["name"] = item.employee_name
+    elif event == EVENT_RESULT:
+        row["kind"] = cards.KIND_RESULTS
+        row["approved"] = status_is_approved(item.result_status_text)
+    else:
+        row["kind"] = cards.KIND_CANCELLED
+    return row
+
+
+def leave_card_link(items: Iterable[LeaveMailItem]) -> str | None:
+    """The first non-empty `link_url` among a bubble's items — the User confirmed the links are the same.
+
+    The stored link is the generic e-Leave entry page (no per-document deep link exists and none of the mails
+    carries a token), so the button is the same for every row of a bubble.
+    """
+    for item in items:
+        url = (item.link_url or "").strip()
+        if url:
+            return url
+    return None
+
+
+async def newest_link_url(db: AsyncSession) -> str | None:
+    """The newest stored `link_url`, for the sample card's buttons only (read-only, never printed).
+
+    One `SELECT`: the few newest links plus the fallback of `leave_card_link` if none of them is usable. The
+    value only ever ends up inside the sample card's button — never a log line, a row or a file.
+    """
+    rows = (await db.execute(
+        select(LeaveMailItem.link_url)
+        .where(LeaveMailItem.link_url.isnot(None))
+        .where(LeaveMailItem.link_url != "")
+        .order_by(LeaveMailItem.mail_date.desc().nullslast(), LeaveMailItem.created_at.desc())
+        .limit(10)
+    )).scalars().all()
+    return next((url.strip() for url in rows if url and url.strip()), None)
+
+
+def _card_sort_key(work: dict[str, Any]) -> tuple:
+    """Oldest first inside a bubble; the bubbles keep their own order when the run is assembled."""
+    return (work["item"].mail_date or _OLDEST, work["item"].imap_uid or 0)
+
+
+async def notify_batches(db: AsyncSession, *, leave_enabled: bool = False, payslip_enabled: bool = False,
+                         max_age_hours: int, now: datetime, portal_url: str = "", brand: str = "WorkDee",
+                         line_sender=None, flex_sender=None, dry_run: bool = False,
+                         only_employees: Iterable[str] = (), ignore_age: bool = False,
+                         text_prefix: str = "", detail_tag: str | None = None,
+                         leave_item_ids: Iterable[Any] | None = None,
+                         payslip_item_ids: Iterable[Any] | None = None,
+                         pilot_badge: bool = False) -> dict[str, Any]:
+    """Send this run's leave and payslip notices as grouped cards.
+
+    Returns `{"leave": counts, "payslip": counts, "batches": counts}`. `notify_once` and
+    `notify_payslips_once` are thin wrappers over this, so the two phases share one send path and one
+    retry/allowlist/window implementation. `enabled=false` for a phase leaves it untouched (no row, no call).
     """
     only = tuple(only_employees)
-    want_ids = set(item_ids) if item_ids is not None else None
-    counts: dict[str, Any] = {
-        "enabled": bool(enabled), "items": 0, "attempted": 0, "line_calls": 0, "outside_pilot": 0,
-        "by_event": {event: 0 for event in EVENTS}, "by_outcome": {},
+    leave_want = set(leave_item_ids) if leave_item_ids is not None else None
+    payslip_want = set(payslip_item_ids) if payslip_item_ids is not None else None
+    leave: dict[str, Any] = {
+        "enabled": bool(leave_enabled), "items": 0, "attempted": 0, "line_calls": 0, "outside_pilot": 0,
+        "cards": 0, "overflow_rows": 0, "by_event": {event: 0 for event in EVENTS}, "by_outcome": {},
     }
-    if not enabled:
-        return counts
-    line_sender = line_sender or _default_line_sender()
+    payslips: dict[str, Any] = {
+        "enabled": bool(payslip_enabled), "items": 0, "periods": 0, "attempted": 0, "line_calls": 0,
+        "outside_pilot": 0, "same_period": 0, "cards": 0, "by_outcome": {},
+    }
+    batches: dict[str, Any] = {"recipients": 0, "line_calls": 0, "messages": 0, "fallback_text": 0}
+    if not leave_enabled and not payslip_enabled:
+        return {"leave": leave, "payslip": payslips, "batches": batches}
+    flex_sender = flex_sender or _default_flex_sender()
+    text_sender = line_sender or _default_line_sender()
 
-    items = (await db.execute(
-        select(LeaveMailItem)
-        .where(LeaveMailItem.parse_status.in_(("OK", "PARTIAL")))
-        .where(LeaveMailItem.kind.in_(STORE_KINDS))
-    )).scalars().all()
-    if want_ids is not None:
-        items = [item for item in items if item.id in want_ids]
-    counts["items"] = len(items)
-    existing = {(row.item_id, row.event): row
-                for row in (await db.execute(select(LeaveNotification))).scalars().all()}
+    leave_existing = {(row.item_id, row.event): row
+                      for row in (await db.execute(select(LeaveNotification))).scalars().all()}
 
-    async def record(item: LeaveMailItem, event: str, recipient: str | None, outcome: str,
-                     detail: str | None) -> None:
-        counts["attempted"] += 1
-        counts["by_event"][event] = counts["by_event"].get(event, 0) + 1
-        counts["by_outcome"][outcome] = counts["by_outcome"].get(outcome, 0) + 1
+    async def record_leave(item: LeaveMailItem, event: str, recipient: str | None, outcome: str,
+                           detail: str | None) -> None:
+        leave["attempted"] += 1
+        leave["by_event"][event] = leave["by_event"].get(event, 0) + 1
+        leave["by_outcome"][outcome] = leave["by_outcome"].get(outcome, 0) + 1
         if dry_run:
             return
-        row = existing.get((item.id, event))
+        row = leave_existing.get((item.id, event))
         if row is None:
             row = LeaveNotification(item_id=item.id, event=event, recipient_employee_id=recipient,
-                                    outcome=outcome, outcome_detail=detail_tag or detail, attempts=0)
+                                    outcome=outcome, outcome_detail=_row_detail(detail, detail_tag),
+                                    attempts=0)
             db.add(row)
-            existing[(item.id, event)] = row
+            leave_existing[(item.id, event)] = row
         row.outcome = outcome
-        row.outcome_detail = detail_tag or detail
+        row.outcome_detail = _row_detail(detail, detail_tag)
         row.attempts = (row.attempts or 0) + 1
         row.last_attempt_at = now
         if outcome == "delivered":
             row.delivered_at = now
-        await db.commit()  # one notice = one transaction
+        await db.commit()
 
-    for item in items:
-        event, recipient, text = notice_for(item)
-        if only and recipient not in only:
-            counts["outside_pilot"] += 1
-            continue
-        within = True if ignore_age else _within_max_age(item.mail_date, max_age_hours, now)
-        if _next_action(existing.get((item.id, event)), within) != "send":
-            continue
-        if not within:
-            await record(item, event, recipient, "skipped_too_old", None)
-            continue
-        if recipient is None:
-            await record(item, event, recipient, "skipped_no_recipient", None)
-            continue
+    payslip_existing = (await db.execute(select(PayslipNotification))).scalars().all()
+    payslip_notices = {(row.recipient_employee_id, row.pay_period): row for row in payslip_existing
+                       if row.outcome != EVENT_PAYSLIP_SAME_PERIOD}
+    payslip_extra = {row.item_id for row in payslip_existing
+                     if row.outcome == EVENT_PAYSLIP_SAME_PERIOD}
+
+    async def record_payslip(item: PayslipMailItem, recipient: str | None, period: date | None,
+                             outcome: str, detail: str | None) -> None:
+        payslips["attempted"] += 1
+        payslips["by_outcome"][outcome] = payslips["by_outcome"].get(outcome, 0) + 1
+        if dry_run:
+            return
+        row = payslip_notices.get((recipient, period)) if outcome != EVENT_PAYSLIP_SAME_PERIOD else None
+        if row is None:
+            row = PayslipNotification(item_id=item.id, recipient_employee_id=recipient, pay_period=period,
+                                      outcome=outcome, outcome_detail=_row_detail(detail, detail_tag),
+                                      attempts=0)
+            db.add(row)
+            if outcome != EVENT_PAYSLIP_SAME_PERIOD:
+                payslip_notices[(recipient, period)] = row
+        row.outcome = outcome
+        row.outcome_detail = _row_detail(detail, detail_tag)
+        row.attempts = (row.attempts or 0) + 1
+        row.last_attempt_at = now
+        if outcome == "delivered":
+            row.delivered_at = now
+        await db.commit()
+
+    leave_work: dict[str, list[dict[str, Any]]] = {}
+    if leave_enabled:
+        items = (await db.execute(
+            select(LeaveMailItem)
+            .where(LeaveMailItem.parse_status.in_(("OK", "PARTIAL")))
+            .where(LeaveMailItem.kind.in_(STORE_KINDS))
+        )).scalars().all()
+        if leave_want is not None:
+            items = [item for item in items if item.id in leave_want]
+        leave["items"] = len(items)
+        for item in items:
+            event, recipient, text = notice_for(item)
+            if only and recipient not in only:
+                leave["outside_pilot"] += 1
+                continue
+            within = True if ignore_age else _within_max_age(item.mail_date, max_age_hours, now)
+            if _next_action(leave_existing.get((item.id, event)), within) != "send":
+                continue
+            if not within:
+                await record_leave(item, event, recipient, "skipped_too_old", None)
+                continue
+            if recipient is None:
+                await record_leave(item, event, recipient, "skipped_no_recipient", None)
+                continue
+            leave_work.setdefault(recipient, []).append(
+                {"item": item, "event": event, "text": text, "row": leave_card_row(item, event)})
+
+    payslip_work: dict[str, list[dict[str, Any]]] = {}
+    if payslip_enabled:
+        payslip_items = (await db.execute(
+            select(PayslipMailItem).where(PayslipMailItem.parse_status.in_(("OK", "PARTIAL")))
+        )).scalars().all()
+        if payslip_want is not None:
+            payslip_items = [item for item in payslip_items if item.id in payslip_want]
+        payslips["items"] = len(payslip_items)
+        groups: dict[tuple[str | None, date | None], list[PayslipMailItem]] = {}
+        for item in payslip_items:
+            groups.setdefault((item.employee_id, item.pay_period), []).append(item)
+        for (recipient, period), group in groups.items():
+            payslips["periods"] += 1
+            ordered = sorted(group, key=lambda i: (i.mail_date or _OLDEST, i.imap_uid or 0))
+            if only and recipient not in only:
+                payslips["outside_pilot"] += 1
+                continue
+            within = True if ignore_age else _within_max_age(ordered[0].mail_date, max_age_hours, now)
+            if _next_action(payslip_notices.get((recipient, period)), within) == "send":
+                if not within:
+                    await record_payslip(ordered[0], recipient, period, "skipped_too_old", None)
+                elif recipient is None:
+                    await record_payslip(ordered[0], recipient, period, "skipped_no_recipient", None)
+                else:
+                    payslip_work.setdefault(recipient, []).append({"item": ordered[0], "period": period})
+            for extra in ordered[1:]:
+                if extra.id in payslip_extra:
+                    continue
+                await record_payslip(extra, recipient, period, EVENT_PAYSLIP_SAME_PERIOD,
+                                     "another payslip of the same period")
+                payslips["same_period"] += 1
+
+    recipients = list(leave_work) + [who for who in payslip_work if who not in leave_work]
+    for recipient in recipients:
+        work = sorted(leave_work.get(recipient, []), key=_card_sort_key)
+        # one payslip card per period, all of them in the same push as the leave card (LINE allows 5)
+        payslip_cards = sorted(payslip_work.get(recipient, []),
+                               key=lambda entry: entry["period"] or date.min)
         line_user = await binding_line_user_id(db, recipient)
         if not line_user:
-            await record(item, event, recipient, "skipped_not_bound", None)
+            for entry in work:
+                await record_leave(entry["item"], entry["event"], recipient, "skipped_not_bound", None)
+            for entry in payslip_cards:
+                await record_payslip(entry["item"], recipient, entry["period"], "skipped_not_bound", None)
             continue
+
+        # One bubble per meaning, in the spec's order: awaiting, results, cancelled, then the payslip(s).
+        # Each entry carries the rows it is responsible for, so a bubble that does not fit in one push can
+        # be recorded honestly instead of being dropped silently.
+        bubbles: list[tuple[str, str, dict[str, Any], list[dict[str, Any]]]] = []
+        overflow: list[dict[str, Any]] = []
+        by_kind: dict[str, list[dict[str, Any]]] = {}
+        for entry in work:
+            by_kind.setdefault(entry["row"]["kind"], []).append(entry)
+        for kind in cards.LEAVE_KINDS:
+            rows = by_kind.get(kind, [])
+            if not rows:
+                continue
+            kept, dropped = rows[:cards.MAX_ITEMS], rows[cards.MAX_ITEMS:]
+            bubbles.append((kind, cards.alt_text(kind, len(rows)),
+                            cards.leave_bubble(kind, [entry["row"] for entry in kept], pilot=pilot_badge,
+                                               brand=brand,
+                                               link_url=leave_card_link([entry["item"] for entry in rows]),
+                                               overflow=len(dropped)),
+                            rows))
+            overflow.extend(dropped)
+        for entry in payslip_cards:
+            bubbles.append((cards.KIND_PAYSLIP, cards.payslip_alt_text(entry["period"]),
+                            cards.payslip_bubble(entry["period"], pilot=pilot_badge, brand=brand,
+                                                 portal_url=portal_url), [entry]))
+        if not bubbles:
+            continue
+        sending, beyond_limit = bubbles[:cards.MAX_MESSAGES], bubbles[cards.MAX_MESSAGES:]
+        payloads = [(alt, contents) for _kind, alt, contents, _entries in sending]
+        batches["recipients"] += 1
+        batches["messages"] += len(payloads)
+        leave["cards"] += sum(1 for kind, _alt, _c, _e in sending if kind != cards.KIND_PAYSLIP)
+        payslips["cards"] += sum(1 for kind, _alt, _c, _e in sending if kind == cards.KIND_PAYSLIP)
+        leave["overflow_rows"] += len(overflow)
+        limit_rows = {id(entry) for _kind, _alt, _c, entries in beyond_limit for entry in entries}
+
         if dry_run:
-            await record(item, event, recipient, "would_send", None)
+            for entry in work:
+                await record_leave(entry["item"], entry["event"], recipient, "would_send", None)
+            for entry in payslip_cards:
+                await record_payslip(entry["item"], recipient, entry["period"], "would_send", None)
             continue
-        outcome, detail = await line_sender(line_user, text_prefix + text, db)
-        counts["line_calls"] += 1
-        await record(item, event, recipient, outcome, detail)
-    return counts
+
+        outcome, detail = await flex_sender(line_user, payloads, db)
+        batches["line_calls"] += 1
+        if any(kind != cards.KIND_PAYSLIP for kind, _alt, _c, _e in sending):
+            leave["line_calls"] += 1                     # one call can carry both phases: credit both
+        if any(kind == cards.KIND_PAYSLIP for kind, _alt, _c, _e in sending):
+            payslips["line_calls"] += 1
+        if detail == "HTTP 400":
+            # LINE refused the Flex payload: send the old plain-text form of **every** owed item once and say
+            # so in outcome_detail (a mixed call must not lose its payslip line).
+            parts = [entry["text"] for entry in work if id(entry) not in limit_rows]
+            parts += [payslip_notice_text(entry["period"], portal_url) for entry in payslip_cards
+                      if id(entry) not in limit_rows]
+            outcome, _fb_detail = await text_sender(line_user, text_prefix + "\n\n".join(parts), db)
+            detail = FLEX_FALLBACK_DETAIL
+            batches["fallback_text"] += 1
+        extra_rows = {id(entry) for entry in overflow}
+        for entry in work:
+            if id(entry) in limit_rows:                  # never entered the push: keep it retryable
+                await record_leave(entry["item"], entry["event"], recipient, "failed", MESSAGE_LIMIT_DETAIL)
+                continue
+            row_detail = GROUPED_OVERFLOW_DETAIL if (id(entry) in extra_rows
+                                                     and outcome == "delivered") else detail
+            await record_leave(entry["item"], entry["event"], recipient, outcome, row_detail)
+        for entry in payslip_cards:
+            if id(entry) in limit_rows:
+                await record_payslip(entry["item"], recipient, entry["period"], "failed",
+                                     MESSAGE_LIMIT_DETAIL)
+                continue
+            await record_payslip(entry["item"], recipient, entry["period"], outcome, detail)
+    return {"leave": leave, "payslip": payslips, "batches": batches}
+
+
+async def notify_once(db: AsyncSession, *, enabled: bool, max_age_hours: int, now: datetime,
+                      line_sender=None, dry_run: bool = False,
+                      only_employees: Iterable[str] = (), ignore_age: bool = False,
+                      text_prefix: str = "", detail_tag: str | None = None,
+                      item_ids: Iterable[Any] | None = None,
+                      flex_sender=None, pilot_badge: bool = False) -> dict[str, Any]:
+    """The leave phase (task 070/071's entry point) — now sending one grouped card per recipient.
+
+    Writes one `leave_notifications` row per (item, event), every outcome, each in its own transaction.
+    `enabled=false` sends nothing and records nothing. Task 071's pilot switches are unchanged:
+    `only_employees` (outsiders are counted in `outside_pilot` and get no row), `ignore_age`, `text_prefix`
+    (kept for the plain-text fallback), `detail_tag`, `item_ids`; task 074 adds `flex_sender` and
+    `pilot_badge` (the grey `ทดสอบ` badge instead of the text prefix).
+    """
+    result = await notify_batches(
+        db, leave_enabled=enabled, payslip_enabled=False, max_age_hours=max_age_hours, now=now,
+        line_sender=line_sender, flex_sender=flex_sender, dry_run=dry_run, only_employees=only_employees,
+        ignore_age=ignore_age, text_prefix=text_prefix, detail_tag=detail_tag, leave_item_ids=item_ids,
+        pilot_badge=pilot_badge)
+    return result["leave"]
+
 
 
 async def notify_payslips_once(db: AsyncSession, *, enabled: bool, max_age_hours: int, now: datetime,
                                portal_url: str = "", line_sender=None, dry_run: bool = False,
                                only_employees: Iterable[str] = (), ignore_age: bool = False,
                                text_prefix: str = "", detail_tag: str | None = None,
-                               item_ids: Iterable[Any] | None = None) -> dict[str, Any]:
-    """Send the payslip notices still owed — one per person per pay period (task 072 item 5).
+                               item_ids: Iterable[Any] | None = None,
+                               flex_sender=None, pilot_badge: bool = False) -> dict[str, Any]:
+    """The payslip phase (task 072's entry point) — now a Flex card, one per person per pay period.
 
-    HR may send two payslips for one month (split income): the **first item in mail-date order** (ties by
-    IMAP UID) carries the notice, every later item of that period is recorded as `skipped_same_period` so the
-    number of payslips stays visible. Retry rules, the 48-hour window, the allowlist and the send path are
-    070's, unchanged; `enabled=false` sends nothing and records nothing.
+    A thin wrapper over `notify_batches`, so the payslip notices share the leave phase's send path, retry
+    rules, window, allowlist and per-item bookkeeping. Task 072's rule is unchanged: the first item of the
+    period in mail-date order carries the notice and every later item is recorded `skipped_same_period`.
     """
-    only = tuple(only_employees)
-    want_ids = set(item_ids) if item_ids is not None else None
-    counts: dict[str, Any] = {"enabled": bool(enabled), "items": 0, "periods": 0, "attempted": 0,
-                              "line_calls": 0, "outside_pilot": 0, "same_period": 0, "by_outcome": {}}
-    if not enabled:
-        return counts
-    line_sender = line_sender or _default_line_sender()
-
-    items = (await db.execute(
-        select(PayslipMailItem).where(PayslipMailItem.parse_status.in_(("OK", "PARTIAL")))
-    )).scalars().all()
-    if want_ids is not None:
-        items = [item for item in items if item.id in want_ids]
-    counts["items"] = len(items)
-
-    groups: dict[tuple[str | None, date | None], list[PayslipMailItem]] = {}
-    for item in items:
-        groups.setdefault((item.employee_id, item.pay_period), []).append(item)
-
-    existing = (await db.execute(select(PayslipNotification))).scalars().all()
-    notices = {(row.recipient_employee_id, row.pay_period): row for row in existing
-               if row.outcome != EVENT_PAYSLIP_SAME_PERIOD}
-    already_extra = {row.item_id for row in existing if row.outcome == EVENT_PAYSLIP_SAME_PERIOD}
-
-    async def write(item: PayslipMailItem, recipient: str | None, period: date | None, outcome: str,
-                    detail: str | None) -> None:
-        counts["attempted"] += 1
-        counts["by_outcome"][outcome] = counts["by_outcome"].get(outcome, 0) + 1
-        if dry_run:
-            return
-        row = notices.get((recipient, period)) if outcome != EVENT_PAYSLIP_SAME_PERIOD else None
-        if row is None:
-            row = PayslipNotification(item_id=item.id, recipient_employee_id=recipient, pay_period=period,
-                                      outcome=outcome, outcome_detail=detail_tag or detail, attempts=0)
-            db.add(row)
-            if outcome != EVENT_PAYSLIP_SAME_PERIOD:
-                notices[(recipient, period)] = row
-        row.outcome = outcome
-        row.outcome_detail = detail_tag or detail
-        row.attempts = (row.attempts or 0) + 1
-        row.last_attempt_at = now
-        if outcome == "delivered":
-            row.delivered_at = now
-        await db.commit()  # one notice = one transaction
-
-    for (recipient, period), group in groups.items():
-        counts["periods"] += 1
-        ordered = sorted(group, key=lambda i: (i.mail_date or _OLDEST, i.imap_uid or 0))
-        winner, extras = ordered[0], ordered[1:]
-        if only and recipient not in only:
-            counts["outside_pilot"] += 1
-            continue                     # an outsider gets no row at all, exactly like the leave pilot
-        within = True if ignore_age else _within_max_age(winner.mail_date, max_age_hours, now)
-        if _next_action(notices.get((recipient, period)), within) == "send":
-            if not within:
-                await write(winner, recipient, period, "skipped_too_old", None)
-            elif recipient is None:
-                await write(winner, recipient, period, "skipped_no_recipient", None)
-            else:
-                line_user = await binding_line_user_id(db, recipient)
-                if not line_user:
-                    await write(winner, recipient, period, "skipped_not_bound", None)
-                elif dry_run:
-                    await write(winner, recipient, period, "would_send", None)
-                else:
-                    text = text_prefix + payslip_notice_text(period, portal_url)
-                    outcome, detail = await line_sender(line_user, text, db)
-                    counts["line_calls"] += 1
-                    await write(winner, recipient, period, outcome, detail)
-        for item in extras:
-            if item.id in already_extra:
-                continue
-            await write(item, recipient, period, EVENT_PAYSLIP_SAME_PERIOD,
-                        "another payslip of the same period")
-            counts["same_period"] += 1
-    return counts
+    result = await notify_batches(
+        db, leave_enabled=False, payslip_enabled=enabled, max_age_hours=max_age_hours, now=now,
+        portal_url=portal_url, line_sender=line_sender, flex_sender=flex_sender, dry_run=dry_run,
+        only_employees=only_employees, ignore_age=ignore_age, text_prefix=text_prefix,
+        detail_tag=detail_tag, payslip_item_ids=item_ids, pilot_badge=pilot_badge)
+    return result["payslip"]
 
 
 async def poll_and_notify(
@@ -1483,14 +1668,15 @@ async def poll_and_notify(
                                            backfill_days=backfill_days, now=now, exists=exists,
                                            uidvalidity=uidvalidity, uids=uids)
             if with_notify:
-                notify_counts = await notify_once(db, enabled=notify_enabled,
-                                                  max_age_hours=notify_max_age_hours, now=now,
-                                                  only_employees=only_employees)
-                # Task 072: the payslip phase runs after the leave phase, under the same lock, with its own
-                # switch but the same 48-hour window, the same allowlist and the same send path.
-                notify_counts["payslip"] = await notify_payslips_once(
-                    db, enabled=payslip_notify_enabled, max_age_hours=notify_max_age_hours, now=now,
-                    portal_url=payslip_portal_url, only_employees=only_employees)
+                # Task 074: one call builds both card types and sends one push per recipient — the leave
+                # card first, the payslip card second — under the same lock, window, allowlist and retries.
+                batch_result = await notify_batches(
+                    db, leave_enabled=notify_enabled, payslip_enabled=payslip_notify_enabled,
+                    max_age_hours=notify_max_age_hours, now=now, portal_url=payslip_portal_url,
+                    only_employees=only_employees)
+                notify_counts = batch_result["leave"]
+                notify_counts["payslip"] = batch_result["payslip"]
+                notify_counts["batches"] = batch_result["batches"]
             else:
                 notify_counts = {"enabled": bool(notify_enabled), "skipped": "no-notify"}
         finally:
@@ -1663,14 +1849,13 @@ async def pilot_history(source: MailSource, session_factory: Callable[[], AsyncS
                 handled_ids.append(item_id)
             await db.commit()
             dry = dry_run or not notify_enabled
-            result["notify"] = await notify_once(
-                db, enabled=True, max_age_hours=max_age_hours, now=now, only_employees=allowlist,
-                ignore_age=True, text_prefix=PILOT_TEXT_PREFIX, detail_tag=PILOT_DETAIL_TAG,
-                item_ids=handled_ids, dry_run=dry)
-            result["payslip_notify"] = await notify_payslips_once(
-                db, enabled=True, max_age_hours=max_age_hours, now=now, portal_url=portal_url,
-                only_employees=allowlist, ignore_age=True, text_prefix=PILOT_TEXT_PREFIX,
-                detail_tag=PILOT_DETAIL_TAG, item_ids=payslip_ids, dry_run=dry)
+            batch = await notify_batches(
+                db, leave_enabled=True, payslip_enabled=True, max_age_hours=max_age_hours, now=now,
+                portal_url=portal_url, only_employees=allowlist, ignore_age=True,
+                text_prefix=PILOT_TEXT_PREFIX, detail_tag=PILOT_DETAIL_TAG, pilot_badge=True,
+                leave_item_ids=handled_ids, payslip_item_ids=payslip_ids, dry_run=dry)
+            result["notify"] = batch["leave"]
+            result["payslip_notify"] = batch["payslip"]
         finally:
             await _unlock(db)
 
@@ -1736,7 +1921,8 @@ def _print_notify_summary(counts: dict[str, Any]) -> None:
     """Counts only — never a name, id, remark, subject, link or token."""
     print("leave-mail notify summary")
     print("  enabled:", counts.get("enabled"), "items:", counts.get("items"),
-          "attempted:", counts.get("attempted"), "line_calls:", counts.get("line_calls"))
+          "attempted:", counts.get("attempted"), "line_calls:", counts.get("line_calls"),
+          "cards:", counts.get("cards"), "overflow_rows:", counts.get("overflow_rows"))
     print("  by_event:", counts.get("by_event"))
     print("  by_outcome:", counts.get("by_outcome"))
     if counts.get("skipped"):
@@ -1748,7 +1934,7 @@ def _print_payslip_summary(counts: dict[str, Any]) -> None:
     print("payslip notify summary")
     print("  enabled:", counts.get("enabled"), "items:", counts.get("items"),
           "periods:", counts.get("periods"), "attempted:", counts.get("attempted"),
-          "line_calls:", counts.get("line_calls"))
+          "line_calls:", counts.get("line_calls"), "cards:", counts.get("cards"))
     if counts.get("outside_pilot"):
         print("  outside_pilot:", counts["outside_pilot"])
     print("  by_outcome:", counts.get("by_outcome"))
@@ -1765,6 +1951,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--send-test-notice", metavar="EMPLOYEE_ID", default=None,
                         help="send one fixed Thai test notice to that employee's APPROVED binding, "
                              "print the outcome word and write nothing")
+    parser.add_argument("--send-test-card", metavar="EMPLOYEE_ID", default=None,
+                        help="send the sample Flex cards (synthetic data) to that employee's APPROVED "
+                             "binding; writes nothing to the database")
     parser.add_argument("--pilot-history", metavar="N", default=None,
                         help="import the newest N (1-10) mails that involve the pilot allowlist and notify "
                              "them with a [ทดสอบ] prefix; requires LEAVE_NOTIFY_ONLY_EMPLOYEES")
@@ -1788,6 +1977,98 @@ def _send_test_notice(employee_id: str) -> int:
     return 0
 
 
+def sample_card_payloads(*, portal_url: str, brand: str,
+                        link_url: str | None) -> list[tuple[str, str, dict[str, Any]]]:
+    """The synthetic sample bubbles of `--send-test-card` — invented values only, never a real one.
+
+    `(kind, alt_text, contents)` in send order: awaiting (3 rows, several leave types, one very long name),
+    results (1 approved + 1 not approved, so the header shows the mixed colour), cancelled (1 row) and the
+    payslip. `link_url` is the button target of every bubble that has one — the caller passes the newest
+    stored link (or the fallback), so the sample teaches the real look.
+    """
+    def row(kind: str, name: str | None, raw_type: str, start: date, end: date | None,
+            qty: str | None, approved: bool | None = None) -> dict[str, Any]:
+        return {"kind": kind, "name": name, "type": cards.leave_type_label(raw_type),
+                "dates": cards.date_range_text(start, end), "qty": cards.quantity_label(qty),
+                "approved": approved}
+
+    awaiting = [
+        row(cards.KIND_AWAITING, "ทดสอบ ตัวอย่างที่หนึ่ง", "-01ลาพักร้อน(ตามสิทธิ)-",
+            date(2026, 10, 9), date(2026, 10, 11), "1.00 วัน"),
+        row(cards.KIND_AWAITING, "ทดสอบ ตัวอย่างที่สอง", "-06ลากิจ(ตามสิทธิ)-",
+            date(2026, 10, 12), None, "0.50 วัน"),
+        row(cards.KIND_AWAITING, "ทดสอบ ตัวอย่างที่สามที่มีชื่อยาวมากจนต้องถูกตัดให้สั้นลงและยาวต่ออีกนิด",
+            "-07ลา OT-", date(2026, 10, 14), date(2026, 10, 14), "2.00 ชั่วโมง"),
+    ]
+    results = [
+        row(cards.KIND_RESULTS, None, "-05ป่วยมีใบแพทย์(ตามสิทธิ)-", date(2026, 10, 1), None, "1 วัน", True),
+        row(cards.KIND_RESULTS, None, "-03ลาบวช-", date(2026, 10, 5), date(2026, 10, 6), "2 วัน", False),
+    ]
+    cancelled = [
+        row(cards.KIND_CANCELLED, None, "-06ลากิจ(ตามสิทธิ)-", date(2026, 10, 7), date(2026, 10, 8),
+            "1 วัน"),
+    ]
+    period = date(2026, 9, 30)
+    return [
+        (cards.KIND_AWAITING, cards.alt_text(cards.KIND_AWAITING, len(awaiting)),
+         cards.leave_bubble(cards.KIND_AWAITING, awaiting, pilot=True, brand=brand, link_url=link_url)),
+        (cards.KIND_RESULTS, cards.alt_text(cards.KIND_RESULTS, len(results)),
+         cards.leave_bubble(cards.KIND_RESULTS, results, pilot=True, brand=brand, link_url=link_url)),
+        (cards.KIND_CANCELLED, cards.alt_text(cards.KIND_CANCELLED, len(cancelled)),
+         cards.leave_bubble(cards.KIND_CANCELLED, cancelled, pilot=True, brand=brand, link_url=link_url)),
+        (cards.KIND_PAYSLIP, cards.payslip_alt_text(period),
+         cards.payslip_bubble(period, pilot=True, brand=brand, portal_url=portal_url)),
+    ]
+
+
+def _send_test_card(employee_id: str) -> int:
+    """`--send-test-card <employee_id>`: the sample bubbles to that employee's APPROVED binding.
+
+    Prints **one line per bubble** (`leave-awaiting delivered`, `payslip skipped (LEAVE_NOTIFY_ENABLED is
+    off)` …) so a card that does not arrive always has a stated reason. Writes nothing to the database.
+    Exit 2 when both notify switches are off (nothing to preview at all). **The User runs this** — it is a
+    real LINE message to a real phone.
+    """
+    if not (settings.leave_notify_enabled or settings.payslip_notify_enabled):
+        print("both LEAVE_NOTIFY_ENABLED and PAYSLIP_NOTIFY_ENABLED are off: nothing to preview",
+              file=sys.stderr)
+        return 2
+    for kind, status in asyncio.run(send_test_card(employee_id)):
+        print(f"{kind} {status}")
+    return 0
+
+
+async def send_test_card(employee_id: str) -> list[tuple[str, str]]:
+    """The awaitable core of `--send-test-card` (the CLI wrapper owns the switches and the exit code).
+
+    Returns `[(kind, status)]` in send order, one entry per bubble including the ones a switch keeps out.
+    Reads a binding, the channel token and **one** newest stored `link_url` (read-only, never printed) and
+    sends only the synthetic sample bubbles; it never writes a row.
+    """
+    from app.database import AsyncSessionLocal
+    from app.line_router import brand_name, send_line_flex_notifications
+
+    off_reasons = {cards.KIND_PAYSLIP: "skipped (PAYSLIP_NOTIFY_ENABLED is off)",
+                   cards.KIND_AWAITING: "skipped (LEAVE_NOTIFY_ENABLED is off)",
+                   cards.KIND_RESULTS: "skipped (LEAVE_NOTIFY_ENABLED is off)",
+                   cards.KIND_CANCELLED: "skipped (LEAVE_NOTIFY_ENABLED is off)"}
+    wanted = [kind for kind in cards.LEAVE_KINDS if settings.leave_notify_enabled]
+    if settings.payslip_notify_enabled:
+        wanted.append(cards.KIND_PAYSLIP)
+
+    async with AsyncSessionLocal() as db:
+        line_user = await binding_line_user_id(db, employee_id)
+        if not line_user:
+            return [(kind, "skipped (no APPROVED LINE binding)") for kind in cards.ALL_KINDS]
+        brand = await brand_name(db)
+        link_url = await newest_link_url(db) or TEST_CARD_FALLBACK_LINK
+        payloads = [(alt, contents) for kind, alt, contents
+                    in sample_card_payloads(portal_url=settings.payslip_portal_url, brand=brand,
+                                            link_url=link_url) if kind in wanted]
+        outcome, _detail = await send_line_flex_notifications(line_user, payloads, db)
+    return [(kind, outcome if kind in wanted else off_reasons[kind]) for kind in cards.ALL_KINDS]
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args = build_parser().parse_args(argv)
@@ -1795,6 +2076,9 @@ def main(argv: list[str] | None = None) -> int:
     # `--send-test-notice` never touches the mailbox and writes nothing; the User runs it himself.
     if args.send_test_notice:
         return _send_test_notice(args.send_test_notice)
+    # `--send-test-card` sends the sample Flex cards from synthetic data; the User runs it, never AI Dev.
+    if args.send_test_card:
+        return _send_test_card(args.send_test_card)
 
     # A malformed allowlist (a non-digit entry) is a configuration error in every mode: stop before any
     # work, so nobody believes the pilot ran while it silently matched nobody. Read through `getattr`
@@ -1866,17 +2150,15 @@ def main(argv: list[str] | None = None) -> int:
 
             async def dry_notify() -> dict[str, Any]:
                 async with AsyncSessionLocal() as db:
-                    leave_counts = await notify_once(
-                        db, enabled=settings.leave_notify_enabled,
-                        max_age_hours=settings.leave_notify_max_age_hours,
-                        now=datetime.now(timezone.utc), dry_run=True, only_employees=allowlist)
-                    payslip_counts = await notify_payslips_once(
-                        db, enabled=settings.payslip_notify_enabled,
+                    batch = await notify_batches(
+                        db, leave_enabled=settings.leave_notify_enabled,
+                        payslip_enabled=settings.payslip_notify_enabled,
                         max_age_hours=settings.leave_notify_max_age_hours,
                         now=datetime.now(timezone.utc), dry_run=True, only_employees=allowlist,
                         portal_url=settings.payslip_portal_url)
-                    leave_counts["payslip"] = payslip_counts
-                    return leave_counts
+                    counts = batch["leave"]
+                    counts["payslip"] = batch["payslip"]
+                    return counts
 
             _print_summary(poll_counts)
             dry_counts = asyncio.run(dry_notify())
