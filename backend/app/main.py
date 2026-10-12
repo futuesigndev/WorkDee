@@ -46,6 +46,7 @@ from app.attendance_router import (
 )
 from app.work_profile_router import router as work_profile_router
 from app.news_router import router as news_router
+from app.leave_router import router as leave_router
 from app.database import AsyncSessionLocal, engine, Base
 from app.line_router import (
     LINE_ACTIVE_EMPLOYEE_INDEX,
@@ -504,6 +505,8 @@ def create_app() -> FastAPI:
     app.include_router(work_profile_router, prefix="/api/v1")
     # Company news, HR side only (task 036). The employee-facing /news/me/* routes are task 037.
     app.include_router(news_router, prefix="/api/v1")
+    # The supervisor's own leave approvals, LINE-verified and read-only (task 076).
+    app.include_router(leave_router, prefix="/api/v1")
 
     @app.get("/health")
     async def health_check():

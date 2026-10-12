@@ -37,6 +37,9 @@ export const PORTAL_SERVICES: PortalService[] = [
   { key: "rounds", title: "รอบลงเวลาของฉัน", description: "ดูรอบ เวลา และสถานที่ลงเวลาของคุณ", href: "/liff/rounds", status: "live" },
   { key: "history", title: "ประวัติการลงเวลา", description: "ดูสิ่งที่ระบบบันทึกไว้ให้คุณย้อนหลัง 12 เดือน", href: "/liff/history", status: "live" },
   { key: "news", title: "ข่าวสารองค์กร", description: "ประกาศและข่าวของบริษัทที่ฝ่ายบุคคลส่งถึงพนักงาน", href: "/liff/news", status: "live" },
+  // The hub has no role gating (031's known limit): every bound employee sees this card, and a person who
+  // approves nothing gets the page's empty state — which is the honest answer, not an error.
+  { key: "approvals", title: "ใบลาที่ต้องพิจารณา", description: "ใบลาของลูกทีมที่รอการพิจารณาของคุณ พร้อมลิงก์ไปตัดสินใจใน e-Leave", href: "/liff/approvals", status: "live" },
   // ── coming (visible on purpose: staff see what is next, the User switches each one on later) ──────
   { key: "faq", title: "ถามตอบ HR", description: "คำถามที่พนักงานถามบ่อย พร้อมคำตอบจากฝ่ายบุคคล", status: "soon" },
   { key: "feedback", title: "ส่งข้อเสนอแนะ (ไม่ระบุตัวตน)", description: "ส่งความคิดเห็นถึงบริษัทโดยไม่ต้องแจ้งชื่อ", status: "soon" },
