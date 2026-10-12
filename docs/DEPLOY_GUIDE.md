@@ -875,6 +875,11 @@ logout / ลบผู้ใช้ / ปิดใช้งาน / ครบโ�
 | `LEAVE_MAIL_SENDER` | ที่อยู่ผู้ส่งเต็มที่ใช้กรอง (`HEADER From`) |
 | `LEAVE_MAIL_ALLOW_PLAINTEXT` | ต้องเป็น `true` ก่อนอนุญาต `security=none` (default `false`) |
 | `LEAVE_MAIL_BACKFILL_DAYS` | จำนวนวันย้อนหลังที่นำเข้าเมื่อรันครั้งแรก/หลัง `UIDVALIDITY` เปลี่ยน (default `30`) |
+| `LEAVE_NOTIFY_ENABLED` | เปิด/ปิดระยะแจ้งเตือนผ่าน LINE (default `false` — ปิดอยู่จะไม่ส่งและไม่บันทึก) |
+| `LEAVE_NOTIFY_MAX_AGE_HOURS` | รายการที่เก่ากว่านี้จะถูกบันทึกเป็น `skipped_too_old` ไม่ส่ง (default `48`) |
+| `LEAVE_NOTIFY_ONLY_EMPLOYEES` | allowlist สำหรับโหมดนำร่อง: employee id คั่นด้วย comma — ว่าง = แจ้งทุกคน (งาน 071) |
+| `PAYSLIP_NOTIFY_ENABLED` | เปิด/ปิดระยะแจ้งเตือนสลิปเงินเดือน — สวิตช์แยกจากใบลา (default `false`) |
+| `PAYSLIP_PORTAL_URL` | ลิงก์ระบบ HR ที่ใส่ในข้อความสลิป — ว่าง = ส่งเฉพาะบรรทัดแรก (งาน 072) |
 
 ### 15.2 ตัวอย่าง systemd (ทุก 5 นาที)
 
@@ -919,6 +924,93 @@ journalctl -u workdee-leave-mail -n 40 --no-pager   # ดู log (ตัวเ�
 */5 * * * * cd /opt/workdee/backend && ./.venv/bin/python -m app.leave_mail_poller >> /var/log/workdee-leave-mail.log 2>&1
 ```
 
+### 15.4 การแจ้งเตือนผ่าน LINE (งาน 070)
+
+หลังอ่านเมลรอบหนึ่ง ตัวอ่านจะรัน **ระยะแจ้งเตือน** ต่อ: `REQUEST` → แจ้ง **ผู้อนุมัติที่ระบุในเมล** ว่า
+มีใบลารออนุมัติ · `RESULT` → แจ้ง **พนักงาน** ว่าอนุมัติแล้ว (หรือมีผลพิจารณาแล้ว) · `CANCEL` → แจ้ง
+**ผู้ขอ** ว่าถูกยกเลิก เป็นข้อความ LINE แบบข้อความล้วน (ไม่มีความยาวมาก ไม่มีลิงก์) ทุกครั้งที่พยายามจะ
+บันทึกผลลงตาราง `leave_notifications` (รวมทุกกรณีที่ข้าม เช่น ยังไม่ผูกบัญชี/ไม่ใช่เพื่อน/เก่าเกิน) เพื่อใช้
+ทำรายงานการลาภายหลัง
+
+- **ค่าใหม่:** `LEAVE_NOTIFY_ENABLED` (default `false` — ปิดอยู่จะไม่ส่งและไม่บันทึก) และ
+  `LEAVE_NOTIFY_MAX_AGE_HOURS` (default `48`)
+- **ออปชันเพิ่ม:** `--no-notify` (อ่านเมลอย่างเดียว) และ `--send-test-notice <employee_id>`
+  (ส่งข้อความทดสอบ 1 ข้อความไปยัง binding ที่อนุมัติแล้ว พิมพ์แค่ผลลัพธ์ ไม่เขียน DB — ผู้ใช้เป็นคนรันเอง)
+- **โควตา:** แผนของ LINE OA เป็นตัวกำหนดจำนวน push ที่ส่งได้ (ผู้ใช้จะซื้อแผนเสียเงินเอง — ไม่บันทึก
+  ตัวเลขในระบบ)
+- ความล้มเหลวของ LINE ไม่ย้อนกลับรายการที่บันทึกไว้แล้ว (แต่ละการแจ้งเตือนเป็น transaction ของตัวเอง)
+  และ **ไม่มี token หรือรหัสผ่านใน log หรือฐานข้อมูล**
+
+```bash
+# ตัวอย่าง
+/opt/workdee/backend/.venv/bin/python -m app.leave_mail_poller --no-notify              # อ่านเมลอย่างเดียว
+/opt/workdee/backend/.venv/bin/python -m app.leave_mail_poller --send-test-notice <employee_id> # ทดสอบ LINE
+```
+
+### 15.5 โหมดนำร่องผู้ใช้คนเดียว (งาน 071)
+
+`--pilot-history N` (N = 1..10; เกิน 10 → exit 2) ดึงเมลจากผู้ส่งล่าสุด N ฉบับโดย **ข้ามหน้าต่าง 48 ชั่วโมง**
+และเก็บ/แจ้งเฉพาะรายการที่เกี่ยวกับ employee id ใน `LEAVE_NOTIFY_ONLY_EMPLOYEES` เท่านั้น (คนนอกลิสต์ถูก
+**นับแต่ไม่เก็บและไม่ส่ง** — ยกเลิกนำร่องภายหลังจะแจ้งตามปกติ) ข้อความทุกฉบับที่ส่งจะขึ้นต้นด้วย `[ทดสอบ] ` และ
+บันทึก `outcome_detail = pilot_history` · โหมดนี้ **ไม่แตะ** `leave_mail_state` (UID/UIDVALIDITY ของ poll
+ปกติคงเดิม) · ต้องมี `LEAVE_NOTIFY_ONLY_EMPLOYEES` (ว่าง → exit 2) และถ้า `LEAVE_NOTIFY_ENABLED=false`
+จะเก็บอย่างเดียวแล้วรายงานว่าจะส่งอะไร
+
+```bash
+python -m app.leave_mail_poller --pilot-history 10 --dry-run   # ดูว่าจะเก็บ/ส่งอะไร ไม่เขียน ไม่ยิง LINE
+python -m app.leave_mail_poller --pilot-history 10             # เก็บ + แจ้งจริง
+```
+
+> [!WARNING]
+> **ห้ามรัน poll ปกติกับกล่องเมลอื่นที่ไม่ใช่กล่อง production** — ถ้าต้องดึงจากกล่องส่วนตัว ให้ใช้
+> `--pilot-history` เท่านั้น แล้วคืนค่า `LEAVE_MAIL_*` ใน `.env` กลับเป็นกล่อง production ให้เรียบร้อย
+
+`LEAVE_NOTIFY_ONLY_EMPLOYEES` ต้องเป็นตัวเลขล้วน (คั่นด้วย comma) — ถ้ามีค่าที่ไม่ใช่ตัวเลข โปรแกรมจะ **exit 2**
+ทันทีโดยไม่ทำงานทั้งในโหมดปกติและโหมดนำร่อง (กันเข้าใจผิดว่าไฟล์ถูกส่งแล้วทั้งที่ไม่มีใครตรงเงื่อนไข)
+
+### 15.6 สลิปเงินเดือน (งาน 072)
+
+poller ตัวเดิมอ่านเมลสลิปจากผู้ส่งรายเดียวกัน (`Subject` ขึ้นต้น `Payslip for … as of dd/mm/yyyy`) แล้ว **แจ้งเตือน
+อย่างเดียว** — ไม่มีตัวเลขเงินเดือน ไม่มีไฟล์ PDF ไม่มีรหัสผ่าน
+
+| ค่า | ความหมาย |
+|---|---|
+| `PAYSLIP_NOTIFY_ENABLED` | สวิตช์ของระยะนี้ (default `false`) — แยกจาก `LEAVE_NOTIFY_ENABLED` โดยสิ้นเชิง |
+| `PAYSLIP_PORTAL_URL` | ลิงก์ระบบ HR ที่พนักงานล็อกอินไปเปิดสลิปเอง — ว่าง = ข้อความเหลือบรรทัดเดียว |
+
+**ตารางที่เก็บ (สร้างด้วย `create_all` เหมือนตารางอื่น)**
+
+| ตาราง | เก็บอะไร |
+|---|---|
+| `payslip_mail_items` | `message_id` (UNIQUE) · `imap_uid` · `uidvalidity` · `mail_date` · `employee_id` · `pay_period` (จากชื่อไฟล์แนบ) · `attachment_size` · `parse_status` · `parse_note` · `created_at` |
+| `payslip_notifications` | หนึ่งแถวต่อ (ผู้รับ, งวด) — `outcome` ใช้คำชุดเดียวกับงาน 070 + `skipped_same_period` · `attempts` · `delivered_at` |
+
+**ไม‌่เก็บ**: งวดสลิปที่อ่านจาก `Subject` (ใช้ตรวจไขว้เท่านั้น), ชื่อพนักงาน, ชื่อไฟล์แนบ, เนื้อเมล, ไฟล์ PDF, ยอดเงิน
+และรหัสผ่านทุกชนิด · เมลสลิปถูกอ่านแบบ **header + `BODYSTRUCTURE` เท่านั้น** (ไม่โหลดไฟล์แนบ ไม่โหลดเนื้อเมล)
+→ ชื่อไฟล์แนบต้องมีรูป `Payslip-<yyyymmdd>-<digits>[(<n>)].<ext>` (`(<n>)` มีหรือไม่มีก็ได้ และถูกเมิน)
+
+**กติกาการแจ้ง**: หนึ่งครั้งต่อคนต่องวด — สลิปซ้ำในงวดเดียวกันถูกบันทึกเป็น `skipped_same_period` (นับไว้ให้เห็นจำนวน)
+ตัวที่ได้แจ้งคือใบที่ `mail_date` เก่าที่สุด (เท่ากันเลือก UID น้อย) · หน้าต่าง 48 ชม. (`LEAVE_NOTIFY_MAX_AGE_HOURS`)
+กติกาการ retry และ `send_line_text_notification` ใช้ตัวเดียวกับใบลา · allowlist ของงาน 071 มีผลกับสลิปด้วย
+
+ข้อความที่ส่ง: `สลิปเงินเดือนงวดวันที่ {dd/mm/yyyy} ส่งถึงอีเมลของคุณแล้ว` + (ถ้ามีลิงก์)
+`ดูรายละเอียดได้ที่ระบบ HR: {link}`
+
+**คำสั่งสำหรับทดลอง (ทำตามลำดับ)**
+
+```powershell
+# 1) ตั้งค่าก่อน: PAYSLIP_PORTAL_URL=<ลิงก์ระบบ HR ใน .env ของจริงเท่านั้น> + PAYSLIP_NOTIFY_ENABLED=true
+#    (ตัวอย่าง)
+python -m app.leave_mail_poller --dry-run                  # ดูจำนวนสลิปที่จะเห็น โดยไม่เขียน ไม่ส่ง
+python -m app.leave_mail_poller --pilot-history 10 --dry-run  # ต้องมี LEAVE_NOTIFY_ONLY_EMPLOYEES
+python -m app.leave_mail_poller --pilot-history 10            # เก็บ+แจ้งเฉพาะคนในลิสต์ คั่นหน้าด้วย [ทดสอบ]
+```
+
+**PDPA**: งานนี้ไม่ขอ ไม่เก็บ ไม่อ่านยอดเงิน ไม่เก็บไฟล์ PDF และไม่เกี่ยวข้องกับรหัสผ่าน (รหัสเปิด PDF เป็นรหัสประชาชนของ
+พนักงานเอง ระบบไม่เคยเห็น) — เก็บเพียง «มีสลิปงวดนี้ ส่งถึงอีเมลแล้ว» เทียบกับหลักการ minimisation ใน
+`docs/03-phase0-risk-pdpa.md` §3.5.1 (ความยินยอม/จำกัดวัตถุประสงค์ของข้อมูลอ่อนไหว) · เอกสารฉบับนั้น
+**ไม่กล่าวถึงข้อมูลเงินเดือน/สลิปเลย** จึงไม่ขัดแย้งกัน แต่เป็นช่องว่างที่ควรเติมในตารางเก็บรักษา §3.5.4
+
 ---
 
-*Last updated: 2026-09-30 | FutureSign Corporate Template v1.x*
+*Last updated: 2026-10-12 | FutureSign Corporate Template v1.x*

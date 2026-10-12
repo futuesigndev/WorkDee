@@ -1,7 +1,7 @@
 import uuid
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
-from sqlalchemy import String, Boolean, Date, DateTime, Text, Time, Integer, Numeric, ForeignKey, JSON, Index, BigInteger
+from sqlalchemy import String, Boolean, Date, DateTime, Text, Time, Integer, Numeric, ForeignKey, JSON, Index, BigInteger, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database import Base
@@ -412,4 +412,99 @@ class LeaveMailState(Base):
     last_uid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_counts: Mapped[dict] = mapped_column(JSONB, default=dict)
+
+
+class LeaveNotification(Base):
+    """One LINE notice owed/sent for one `leave_mail_items` row (task 070).
+
+    The notify phase of `app.leave_mail_poller` writes exactly one row per (item, event,
+    recipient_employee_id) — the UNIQUE key makes a re-run idempotent. **Every outcome is recorded,
+    including every skipped one** (`delivered`, `skipped_not_friend`, `skipped_not_bound`,
+    `skipped_no_token`, `skipped_no_recipient`, `skipped_too_old`, `failed`) — this table is the data
+    source for the later leave report, not just a log of deliveries. `outcome_detail` is a short
+    non-sensitive reason (a LINE HTTP status code, a skip reason); it never holds a token, a user id or
+    the message text. Timestamps are timestamptz.
+    """
+
+    __tablename__ = "leave_notifications"
+    __table_args__ = (
+        UniqueConstraint("item_id", "event", "recipient_employee_id",
+                         name="uq_leave_notifications_item_event_recipient"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    item_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("leave_mail_items.id", ondelete="CASCADE"), index=True
+    )
+    event: Mapped[str] = mapped_column(String(32))
+    recipient_employee_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    outcome: Mapped[str] = mapped_column(String(32))
+    outcome_detail: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)
+
+
+class PayslipMailItem(Base):
+    """One parsed Bplus payslip mail (task 072), written by the standalone poller `leave_mail_poller`.
+
+    Deliberately narrow: the row records **that** a payslip arrived, for which period and which employee —
+    never an amount, never the PDF, never the mail body, the person's name or the attachment's file name.
+    Both stored values come from the attachment file name the task-072 probe validated
+    (`Payslip-<yyyymmdd>-<digits>[(<n>)].<ext>`, the optional `(<n>)` ignored), cross-checked against the
+    date in the Subject: a mismatch is `PARTIAL` and the note says which side supplied which date.
+
+    The Subject, the body (which names the national-id password) and the attachment bytes are seen only as
+    MIME structure metadata and are never stored. `message_id` is UNIQUE, so a re-run is idempotent.
+    Timestamps are timestamptz.
+    """
+
+    __tablename__ = "payslip_mail_items"
+    __table_args__ = (
+        Index("ix_payslip_mail_items_period_employee", "pay_period", "employee_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    message_id: Mapped[str] = mapped_column(String(998), unique=True)
+    imap_uid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    uidvalidity: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    mail_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    employee_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    pay_period: Mapped[date | None] = mapped_column(Date, nullable=True)
+    attachment_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    parse_status: Mapped[str] = mapped_column(String(12), default="OK")
+    parse_note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)
+
+
+class PayslipNotification(Base):
+    """One LINE notice owed/sent for one payslip period (task 072).
+
+    The rule is **one notice per person per period**: HR can send two payslips for one month (split income)
+    and the employee must not be told twice. `pay_period` is carried here (denormalised from the item)
+    because the spec's protection is a unique key on `(recipient_employee_id, pay_period)`; it is a
+    **partial** unique index excluding `skipped_same_period`, so each extra payslip of the same period can
+    still record its own `skipped_same_period` row and stays countable. `outcome` uses 070's vocabulary plus
+    `skipped_same_period`; every outcome is recorded, including every skip. Timestamps are timestamptz.
+    """
+
+    __tablename__ = "payslip_notifications"
+    __table_args__ = (
+        Index("uq_payslip_notifications_recipient_period", "recipient_employee_id", "pay_period",
+              unique=True, postgresql_where=text("outcome <> 'skipped_same_period'")),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    item_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("payslip_mail_items.id", ondelete="CASCADE"), index=True
+    )
+    recipient_employee_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    pay_period: Mapped[date | None] = mapped_column(Date, nullable=True)
+    outcome: Mapped[str] = mapped_column(String(32))
+    outcome_detail: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)
 

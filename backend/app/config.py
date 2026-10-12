@@ -124,6 +124,27 @@ class Settings(BaseSettings):
     LEAVE_MAIL_ALLOW_PLAINTEXT: str = "false"
     LEAVE_MAIL_BACKFILL_DAYS: str = "30"
 
+    # ── Leave notices by LINE (task 070) ──────────────────────────────────────
+    # The poller's notify phase sends a short Thai LINE push per stored leave item. `LEAVE_NOTIFY_ENABLED`
+    # is OFF by default, so a fresh install sends nothing and records nothing. `LEAVE_NOTIFY_MAX_AGE_HOURS`
+    # keeps the first (backfill) run from flooding people with old mail. No monthly cap (the User will buy
+    # a paid OA plan). Parsed through `leading_int`/`flag_is_on` like the 068 settings.
+    LEAVE_NOTIFY_ENABLED: str = "false"
+    LEAVE_NOTIFY_MAX_AGE_HOURS: str = "48"
+    # Pilot allowlist (task 071): comma-separated employee ids. Empty = no limit (today's behaviour).
+    # When non-empty the notify phase handles only notices whose recipient is in the list; everyone else
+    # is counted (`outside_pilot`) and gets no row and no LINE call, so lifting the pilot later notifies
+    # them normally. No secret here — it is a list of ids. Parsed by `leave_notify_only_employees`.
+    LEAVE_NOTIFY_ONLY_EMPLOYEES: str = ""
+
+    # ── LINE notices for payslips (task 072) ─────────────────────────────────
+    # The same poller can tell an employee that a payslip has arrived. Its **own** switch, OFF by default and
+    # independent of LEAVE_NOTIFY_ENABLED. No amount, no name and no PDF is ever involved — the notice carries
+    # the period and a link to the HR system, nothing else. `PAYSLIP_PORTAL_URL` is that link; empty = the
+    # notice is sent with its first line only. A real host name belongs in each deployment's own `.env`.
+    PAYSLIP_NOTIFY_ENABLED: str = "false"
+    PAYSLIP_PORTAL_URL: str = ""
+
     @property
     def leave_mail_port(self) -> int:
         """IMAP port; a junk value falls back to 143."""
@@ -144,6 +165,33 @@ class Settings(BaseSettings):
         """One of `ssl` | `starttls` | `none`; anything unrecognised falls back to the safe `ssl`."""
         value = (self.LEAVE_MAIL_IMAP_SECURITY or "").strip().lower()
         return value if value in {"ssl", "starttls", "none"} else "ssl"
+
+    @property
+    def leave_notify_enabled(self) -> bool:
+        """Whether the poller's LINE notify phase may send anything (default OFF)."""
+        return flag_is_on(self.LEAVE_NOTIFY_ENABLED)
+
+    @property
+    def leave_notify_max_age_hours(self) -> int:
+        """How old a leave item may be and still be notified (never negative; default 48)."""
+        return max(0, leading_int(self.LEAVE_NOTIFY_MAX_AGE_HOURS, 48))
+
+    @property
+    def leave_notify_only_employees(self) -> tuple[str, ...]:
+        """The pilot allowlist (task 071): the employee ids in `LEAVE_NOTIFY_ONLY_EMPLOYEES`. An empty
+        tuple means no limit — today's behaviour, notify everyone."""
+        raw = self.LEAVE_NOTIFY_ONLY_EMPLOYEES or ""
+        return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+    @property
+    def payslip_notify_enabled(self) -> bool:
+        """Whether the poller's payslip notify phase may send anything (default OFF, its own switch)."""
+        return flag_is_on(self.PAYSLIP_NOTIFY_ENABLED)
+
+    @property
+    def payslip_portal_url(self) -> str:
+        """The HR-system link put in a payslip notice; empty means the notice carries no link line."""
+        return (self.PAYSLIP_PORTAL_URL or "").strip()
 
     @property
     def session_max_renewals(self) -> int:

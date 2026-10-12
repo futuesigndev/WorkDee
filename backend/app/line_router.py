@@ -274,6 +274,37 @@ async def send_line_welcome_notification(line_user_id: str, db: AsyncSession) ->
         print(f"Failed to send LINE push notification: {e}")
         return "failed"
 
+
+# Cap for an outgoing leave notice (LINE's own text limit is 5000; a notice is a few short lines).
+MAX_NOTIFICATION_TEXT = 1000
+
+
+async def send_line_text_notification(line_user_id: str, text: str, db: AsyncSession) -> tuple[str, str | None]:
+    """Push one plain-text LINE message to one user; returns ``(outcome, detail)`` (task 070).
+
+    Sibling of :func:`send_line_welcome_notification` (which it does not touch) and uses the same honest
+    outcome words — ``delivered`` / ``skipped_not_friend`` / ``skipped_no_token`` / ``failed``. The
+    friendship lookup runs first because LINE answers 200 and drops the message for a non-friend; then
+    ``line_richmenu.push_text`` sends it. ``detail`` is a short, non-sensitive reason (a LINE HTTP status
+    code, or the exception type) for the ``leave_notifications`` row — never a token, id or body.
+    """
+    line_token = await line_channel_token(db)
+    if not line_token:
+        return "skipped_no_token", None
+    body = (text or "")[:MAX_NOTIFICATION_TEXT]
+    try:
+        profile_res = await line_richmenu.get_profile(line_token, line_user_id)
+        if profile_res.status_code == 404:
+            return "skipped_not_friend", "profile 404"
+        profile_res.raise_for_status()
+        await line_richmenu.push_text(line_token, line_user_id, body)
+        return "delivered", None
+    except httpx.HTTPStatusError as exc:
+        return "failed", f"HTTP {exc.response.status_code}"
+    except Exception as exc:  # noqa: BLE001 - never surface the token or a response body
+        return "failed", type(exc).__name__
+
+
 @router.get("/line/status")
 async def get_own_line_binding_status(
     db: AsyncSession = Depends(get_db),
