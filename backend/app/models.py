@@ -397,6 +397,11 @@ class LeaveMailItem(Base):
     qty_text: Mapped[str | None] = mapped_column(String(64), nullable=True)
     qty_value: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
     qty_unit: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # Task 083: the day figure and the hour figure, kept **separately** (the live texts carry the same
+    # quantity twice — Thai unit + English mirror — so the two columns are filled from the Thai unit only,
+    # never converted one into the other).
+    qty_days: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    qty_hours: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
     approver_employee_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     endorsee_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     result_status_text: Mapped[str | None] = mapped_column(String(200), nullable=True)

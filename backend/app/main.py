@@ -47,6 +47,7 @@ from app.attendance_router import (
 from app.work_profile_router import router as work_profile_router
 from app.news_router import router as news_router
 from app.leave_router import router as leave_router
+from app.leave_report_router import router as leave_report_router
 from app.database import AsyncSessionLocal, engine, Base
 from app.line_router import (
     LINE_ACTIVE_EMPLOYEE_INDEX,
@@ -338,6 +339,8 @@ async def ensure_leave_report_columns(conn: AsyncConnection) -> list[str]:
         "leave_type_code": "VARCHAR(8)",
         "qty_value": "NUMERIC(12, 2)",
         "qty_unit": "VARCHAR(16)",
+        "qty_days": "NUMERIC(12, 2)",
+        "qty_hours": "NUMERIC(12, 2)",
     }
     added: list[str] = []
     for name, ddl_type in wanted.items():
@@ -553,6 +556,8 @@ def create_app() -> FastAPI:
     app.include_router(news_router, prefix="/api/v1")
     # The supervisor's own leave approvals, LINE-verified and read-only (task 076).
     app.include_router(leave_router, prefix="/api/v1")
+    # The HR leave report, admin-session guarded, read-only except its export audit row (task 079).
+    app.include_router(leave_report_router, prefix="/api/v1")
 
     @app.get("/health")
     async def health_check():

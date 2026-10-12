@@ -36,7 +36,7 @@ import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from email.header import decode_header, make_header
 from html.parser import HTMLParser
 from typing import Any, Callable, Iterable, Protocol
@@ -275,6 +275,55 @@ def parse_quantity(text: str | None) -> tuple[Decimal | None, str | None]:
     return _quantity_number(m.group(1)), (unit or None)
 
 
+_PAIR_RE = re.compile(r"([+-]?[0-9][0-9.,]*)(?:\s*([^\s0-9.,][^\s0-9]*))?")
+
+
+def parse_quantities(text: str | None) -> list[tuple[Decimal, str]]:
+    """**Every** `(number, unit)` pair in the text, in order (task 083).
+
+    The live Bplus texts carry the same figure twice — the Thai unit and its English mirror, e.g.
+    `4.00 ชม. 4.00 Hr.` or `1.00 วัน 1.00 Day` (task 083 survey) — so this returns both pairs. A unit word
+    keeps the text as sent with a trailing `.` trimmed (`ชม.` -> `ชม`). Junk and empty text yield `[]`, and
+    a number with no unit word is not a pair. Same tolerance as `parse_quantity`: Thai digits, a comma
+    decimal mark. An unknown unit word is kept as it was written (never dropped).
+    """
+    if not text:
+        return []
+    out: list[tuple[Decimal, str]] = []
+    for m in _PAIR_RE.finditer(str(text).translate(_THAI_TO_ARABIC)):
+        number = _quantity_number(m.group(1))
+        unit = (m.group(2) or "").strip().rstrip(".").strip()
+        if number is not None and unit:
+            out.append((number, unit))
+    return out
+
+
+#: The unit words that mean days / hours; every other unit word is kept but not summed into either column.
+DAY_UNITS = ("วัน",)
+HOUR_UNITS = ("ชม",)
+
+
+def _round2(value: Decimal) -> Decimal:
+    """Store at two decimals, rounded half-up (never bankers' rounding)."""
+    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def quantities_by_kind(text: str | None) -> tuple[Decimal | None, Decimal | None]:
+    """`(days, hours)` from a `qty_text` — the first pair whose unit is `วัน` / `ชม`, else `None`.
+
+    The English mirror (`Day`, `Hr.`) is a different unit word, so it is **not** added to either column: only
+    the Thai unit decides, exactly as the spec says. No conversion between the two is ever attempted.
+    """
+    days: Decimal | None = None
+    hours: Decimal | None = None
+    for value, unit in parse_quantities(text):
+        if days is None and unit in DAY_UNITS:
+            days = _round2(value)
+        elif hours is None and unit in HOUR_UNITS:
+            hours = _round2(value)
+    return days, hours
+
+
 def _report_field_unparsed(parsed: ParsedMail) -> bool:
     """True when a non-empty source text produced no report value (task 078). Count only."""
     if parsed.leave_type_text and parse_leave_type_code(parsed.leave_type_text) is None:
@@ -502,6 +551,7 @@ def item_values(parsed: ParsedMail, *, uid: int | None, uidvalidity: int | None,
     mail carried; they stay `NULL` when the text cannot be parsed, and the `*_text` columns remain the
     source of truth."""
     qty_value, qty_unit = parse_quantity(parsed.qty_text)
+    qty_days, qty_hours = quantities_by_kind(parsed.qty_text)
     return {
         "message_id": message_key(parsed, uid=uid, uidvalidity=uidvalidity, folder=folder),
         "imap_uid": uid,
@@ -520,6 +570,8 @@ def item_values(parsed: ParsedMail, *, uid: int | None, uidvalidity: int | None,
         "qty_text": parsed.qty_text,
         "qty_value": qty_value,
         "qty_unit": qty_unit,
+        "qty_days": qty_days,
+        "qty_hours": qty_hours,
         "approver_employee_id": parsed.approver_employee_id,
         "endorsee_name": parsed.endorsee_name,
         "result_status_text": parsed.result_status_text,
@@ -1225,22 +1277,28 @@ def dry_run(source: MailSource, *, folder: str, sender: str) -> dict[str, Any]:
 async def _report_fields_left_null(db: AsyncSession) -> int:
     stmt = select(func.count()).select_from(LeaveMailItem).where(
         or_(and_(LeaveMailItem.leave_type_code.is_(None), LeaveMailItem.leave_type_text.is_not(None)),
-            and_(LeaveMailItem.qty_value.is_(None), LeaveMailItem.qty_text.is_not(None))))
+            and_(LeaveMailItem.qty_value.is_(None), LeaveMailItem.qty_days.is_(None),
+                 LeaveMailItem.qty_hours.is_(None), LeaveMailItem.qty_text.is_not(None))))
     return int(await db.scalar(stmt) or 0)
 
 
 async def backfill_report_fields(db: AsyncSession) -> dict[str, int]:
-    """Fill `leave_type_code`/`qty_value`/`qty_unit` for stored rows where they are `NULL` (task 078).
+    """Fill the report columns for stored rows where they are `NULL` (tasks 078 + 083).
 
     A plain UPDATE of `NULL` columns only — it never overwrites a value that is already there, so a
-    concurrent poller run and a second backfill are both safe. A row whose source text is empty stays
-    `NULL`; a row whose text cannot be parsed is counted in `left_null` and stays `NULL`. Counts only.
+    concurrent poller run and a second backfill are both safe. The two unit-specific columns are selected
+    only when the text actually carries that unit word (`LIKE '%วัน%'` / `'%ชม%'`), so an hours-only row
+    (which legitimately has no `qty_days`) is **not** re-scanned on every run: a second run selects nothing
+    and fills 0. A row whose source text is empty stays `NULL`; a row whose text cannot be parsed is counted
+    in `left_null` and stays `NULL`. Counts only.
     """
     rows = (await db.execute(select(LeaveMailItem).where(
         or_(and_(LeaveMailItem.leave_type_code.is_(None),
                  LeaveMailItem.leave_type_text.is_not(None)),
             and_(LeaveMailItem.qty_value.is_(None), LeaveMailItem.qty_text.is_not(None)),
-            and_(LeaveMailItem.qty_unit.is_(None), LeaveMailItem.qty_text.is_not(None)))))).scalars().all()
+            and_(LeaveMailItem.qty_unit.is_(None), LeaveMailItem.qty_text.is_not(None)),
+            and_(LeaveMailItem.qty_days.is_(None), LeaveMailItem.qty_text.like("%วัน%")),
+            and_(LeaveMailItem.qty_hours.is_(None), LeaveMailItem.qty_text.like("%ชม%")))))).scalars().all()
     seen = len(rows)
     filled = 0
     for row in rows:
@@ -1257,6 +1315,13 @@ async def backfill_report_fields(db: AsyncSession) -> dict[str, int]:
                 changed = True
             if row.qty_unit is None and unit is not None:
                 row.qty_unit = unit
+                changed = True
+            days, hours = quantities_by_kind(row.qty_text)
+            if row.qty_days is None and days is not None:
+                row.qty_days = days
+                changed = True
+            if row.qty_hours is None and hours is not None:
+                row.qty_hours = hours
                 changed = True
         if changed:
             filled += 1

@@ -68,6 +68,7 @@ async def seed_data(db: AsyncSession):
     settings_id = menu_map.get("settings")
     config_app_id = menu_map.get("config-app")
     operation_id = menu_map.get("operation")
+    report_id = menu_map.get("report")
     child_menus = [
         {"key": "users", "label": "ผู้ใช้งาน", "path": "/dashboard/users", "icon": "Users", "order": 1, "parent_id": settings_id},
         {"key": "roles", "label": "บทบาทและสิทธิ์", "path": "/dashboard/roles", "icon": "ShieldCheck", "order": 2, "parent_id": settings_id},
@@ -91,6 +92,10 @@ async def seed_data(db: AsyncSession):
         # records page. The icon name must exist in the shell's `IconMap` (`dashboard/layout.tsx`),
         # otherwise the sidebar silently falls back to a plain circle — `FileText` is already there.
         {"key": "news", "label": "ข่าวสารองค์กร", "path": "/dashboard/operation/news", "icon": "FileText", "order": 2, "parent_id": operation_id},
+        # Task 079. The HR leave report — usage by employee and type. Under the "รายงาน" group. Admin
+        # only (the grant below adds it); the icon name must exist in the shell's `IconMap`, and
+        # `BarChart2` already does (it is the "รายงาน" menu's own icon).
+        {"key": "leave-report", "label": "รายงานการลา", "path": "/dashboard/leave-report", "icon": "BarChart2", "order": 1, "parent_id": report_id},
     ]
 
     for c_data in child_menus:

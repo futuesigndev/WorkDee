@@ -28,7 +28,6 @@ exactly that, and the route deliberately does not guess an approver for them.
 
 from __future__ import annotations
 
-import hashlib
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
@@ -39,20 +38,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import leave_cards as cards
 from app import leave_mail_poller as poller
 from app.database import get_db
+from app.leave_cases import (APPROVAL_STATES, STATE_APPROVED, STATE_AWAITING, STATE_CANCELLED,
+                             STATE_NOT_APPROVED, case_key_for, case_state, mail_instant, safe_link)
 from app.line_identity import LineIdentity, get_bound_employee, get_verified_line_identity
 from app.models import LeaveMailItem
 
 router = APIRouter(prefix="/leave", tags=["leave"])
 
-# ─── The window, the page and the four states (every number lives here, once) ───────────────────────
+# ─── The window and the page (every number lives here, once). The four states and the case/state rule live
+# in `leave_cases` (task 079), shared with the HR report so the two pages can never disagree. ────────────
 APPROVALS_WINDOW_DAYS = 60      # a case older than this drops off the page
 APPROVALS_PAGE_SIZE = 20        # cases per response
-
-STATE_AWAITING = "AWAITING"
-STATE_APPROVED = "APPROVED"
-STATE_NOT_APPROVED = "NOT_APPROVED"
-STATE_CANCELLED = "CANCELLED"
-APPROVAL_STATES = (STATE_AWAITING, STATE_APPROVED, STATE_NOT_APPROVED, STATE_CANCELLED)
 
 # Thai sentences the page shows as-is (the same wording the cards use for the four states).
 STATE_NOT_VALID_TH = (
@@ -61,41 +57,9 @@ STATE_NOT_VALID_TH = (
 CURSOR_PAIR_TH = "ตัวบอกตำแหน่งของรายการถัดไปไม่ครบ (ต้องส่ง before และ before_id มาคู่กัน)"
 CURSOR_TIMEZONE_TH = "เวลาของตัวบอกตำแหน่งต้องระบุเขตเวลา (เช่น 2026-09-30T07:00:00+00:00)"
 
-# The kinds whose rows may decide a case's state, mapped to the state they mean.
-_KIND_STATE = {
-    "REQUEST": STATE_AWAITING,
-    "CANCEL": STATE_CANCELLED,
-}
-
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def _mail_instant(value: datetime | None) -> datetime:
-    """A comparable instant for a stored `mail_date` (naive values are read as UTC, never as local)."""
-    if value is None:
-        return datetime.min.replace(tzinfo=timezone.utc)
-    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-
-
-def case_key_for(row: LeaveMailItem) -> str:
-    """The opaque case key: a hash of the document number, or of the row id when there is none.
-
-    Opaque on purpose — the page never needs the document number, and the payload must not carry it. It is
-    deterministic, so the same document answers with the same key on every request and in the cursor.
-    """
-    document_no = (row.document_no or "").strip()
-    seed = f"leave-case:{document_no}" if document_no else f"leave-row:{row.id}"
-    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
-
-
-def safe_link(url: str | None) -> str | None:
-    """`http`/`https` only — anything else (`javascript:`, `ftp:`, empty) becomes `None` and no button."""
-    value = (url or "").strip()
-    if not value or value.split(":", 1)[0].lower() not in ("http", "https"):
-        return None
-    return value
 
 
 def case_row(*, employee_name: str | None, leave_type: str | None, date_from,
@@ -111,28 +75,6 @@ def case_row(*, employee_name: str | None, leave_type: str | None, date_from,
         "link_url": safe_link(link_url),
         "mail_date": mail_date.isoformat() if mail_date else None,
     }
-
-
-def case_state(rows: Iterable[LeaveMailItem]) -> tuple[str, LeaveMailItem] | None:
-    """`(state, deciding row)` from the case's newest **usable** row, or `None` when no row can decide.
-
-    `FAILED` rows are ignored outright. A `PARTIAL` row is used only when it carries what its state needs —
-    a `RESULT` needs its status text, because without it there is no way to say approved or not approved
-    (the same classification the notice cards use decides which). Ordering is `mail_date` descending with
-    `id` descending as the tie-break, so a re-sent REQUEST never overturns a newer RESULT or CANCEL.
-    """
-    ordered = sorted(rows, key=lambda row: (_mail_instant(row.mail_date), row.id), reverse=True)
-    for row in ordered:
-        if row.parse_status == "FAILED":
-            continue
-        if row.kind == "RESULT":
-            if not (row.result_status_text or "").strip():
-                continue                      # a PARTIAL without its status text decides nothing
-            state = STATE_APPROVED if poller.status_is_approved(row.result_status_text) else STATE_NOT_APPROVED
-            return state, row
-        if row.kind in _KIND_STATE:
-            return _KIND_STATE[row.kind], row
-    return None
 
 
 def case_dict(key: str, rows: list[LeaveMailItem]) -> dict[str, Any] | None:
@@ -187,7 +129,7 @@ async def load_cases(db: AsyncSession) -> list[tuple[str, list[LeaveMailItem]]]:
     for row in rows:
         grouped.setdefault(case_key_for(row), []).append(row)
     for case_rows in grouped.values():
-        case_rows.sort(key=lambda row: (_mail_instant(row.mail_date), row.id), reverse=True)
+        case_rows.sort(key=lambda row: (mail_instant(row.mail_date), row.id), reverse=True)
     return list(grouped.items())
 
 
@@ -225,7 +167,7 @@ async def list_my_approvals(
             continue                          # nobody to show it to: a case with no REQUEST row
         if not visible_to(rows, employee_id):
             continue                          # somebody else's approval
-        if _mail_instant(rows[0].mail_date) < cutoff:
+        if mail_instant(rows[0].mail_date) < cutoff:
             continue                          # the newest row fell out of the window
         payload = case_dict(key, rows)
         if payload is None:
@@ -236,12 +178,12 @@ async def list_my_approvals(
     for _key, payload, _rows in visible:
         counts[payload["state"]] += 1
 
-    ordered = sorted(visible, key=lambda entry: (_mail_instant(entry[2][0].mail_date), entry[0]),
+    ordered = sorted(visible, key=lambda entry: (mail_instant(entry[2][0].mail_date), entry[0]),
                      reverse=True)
     if before is not None and before_id is not None:
         ordered = [entry for entry in ordered
-                   if (_mail_instant(entry[2][0].mail_date), entry[0])
-                   < (_mail_instant(before), before_id)]
+                   if (mail_instant(entry[2][0].mail_date), entry[0])
+                   < (mail_instant(before), before_id)]
     if state is not None:
         ordered = [entry for entry in ordered if entry[1]["state"] == state]
 
@@ -250,7 +192,7 @@ async def list_my_approvals(
     next_cursor = None
     if more and page:
         last_key, _payload, last_rows = page[-1]
-        next_cursor = {"before": _mail_instant(last_rows[0].mail_date).isoformat(), "before_id": last_key}
+        next_cursor = {"before": mail_instant(last_rows[0].mail_date).isoformat(), "before_id": last_key}
 
     return {
         "items": [payload for _key, payload, _rows in page],
