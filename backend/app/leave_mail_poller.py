@@ -109,6 +109,8 @@ class ParsedMail:
     parse_status: str = "OK"
     parse_note: str | None = None
     labels: dict[str, str] = field(default_factory=dict)
+    # Task 081: the Subject or the From came through as bytes nothing could read. Counted, never printed.
+    undecodable_header: bool = False
 
 
 # ─── Small helpers ────────────────────────────────────────────────────────────────────────────────
@@ -125,14 +127,85 @@ def _text(value: Any, cap: int = _TEXT_CAP) -> str | None:
 _NORM_WS = re.compile(r"\s+")
 
 
-def decoded_header(msg: email.message.Message, name: str) -> str:
-    raw = msg.get(name)
-    if not raw:
+# Task 081: a header whose bytes are neither UTF-8 nor cp874 keeps this marker instead of replacement
+# characters, so the caller can count the mail and no mangled text ever reaches the log or the database.
+UNDECODABLE_HEADER = "<header not decodable>"
+
+
+def is_undecodable_header(value: str | None) -> bool:
+    return value == UNDECODABLE_HEADER
+
+
+def _header_text(msg: email.message.Message, name: str) -> str:
+    """The value of one header, with the folding removed and the original bytes intact.
+
+    `Message.get()` runs the value through the policy, which turns a raw 8-bit header into `\ufffd`
+    placeholders and **loses the bytes** (a windows-874 Subject comes back as `\ufffd\ufffd\ufffd...`),
+    so `raw_items()` is the source of truth whenever `.get()` shows a replacement character: it hands the
+    bytes over as `surrogateescape` placeholders. It also keeps the fold (`\r\n `), and RFC 5322
+    unfolding is simply dropping the CRLF.
+    """
+    value = msg.get(name)
+    if value is None:
         return ""
+    if "\ufffd" in value:
+        low = name.lower()
+        for key, item in msg.raw_items():
+            if key.lower() == low:
+                value = item
+                break
+    return value.replace("\r\n", "").replace("\r", "").replace("\n", "")
+
+
+def _decode_bytes(payload: bytes) -> str | None:
+    """The text of a header value that arrived as raw bytes, or `None` when no codec can read it.
+
+    Strict UTF-8 first — a value that is valid in both codecs is text (`b"\xc3\xa9"` is `é`, while cp874
+    would read the same bytes as Thai garbage) — then cp874, the single-byte Thai codec that
+    `windows-874`, `tis-620` and `iso-8859-11` all name (these values are exactly what Bplus/Outlook
+    send). Never `errors="replace"`: a byte cp874 leaves undefined (0xDB-0xDE, 0xFC-0xFF) must be
+    reported as undecodable, not silently turned into `\ufffd`.
+    """
+    for codec in ("utf-8", "cp874"):
+        try:
+            return payload.decode(codec)
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def decoded_header(msg: email.message.Message, name: str) -> str:
+    """The text of one header, or `UNDECODABLE_HEADER` when its bytes cannot be read at all.
+
+    Three shapes reach this function: an ASCII value that may carry RFC 2047 encoded words, a value whose
+    bytes came through raw with no encoding at all (Outlook/Exchange do this with Thai text), and a value
+    that is neither. Encoded words keep their declared charset, with `windows-874`/`tis-620`/
+    `iso-8859-11` mapped to `cp874` by `resolve_codec` because Python has no codec under those names.
+    """
+    raw = _header_text(msg, name)
+    if not raw.strip():
+        return ""
+    if any("\udc80" <= char <= "\udcff" for char in raw):
+        # Raw 8-bit bytes: the mail library kept them as surrogateescape placeholders.
+        text = _decode_bytes(raw.encode("utf-8", "surrogateescape"))
+        return UNDECODABLE_HEADER if text is None else text
     try:
-        return str(make_header(decode_header(raw)))
+        chunks = decode_header(raw)
     except Exception:  # noqa: BLE001 - a broken header must never crash a run
-        return str(raw)
+        return UNDECODABLE_HEADER
+    for payload, charset in chunks:
+        if not isinstance(payload, bytes) or not charset:
+            continue
+        try:
+            payload.decode(resolve_codec(charset))
+        except (LookupError, UnicodeDecodeError):
+            # A declared charset cannot read its own bytes: mark it rather than store mojibake.
+            return UNDECODABLE_HEADER
+    try:
+        return str(make_header([(payload, resolve_codec(charset)) if isinstance(payload, bytes) and charset
+                                else (payload, charset) for payload, charset in chunks]))
+    except Exception:  # noqa: BLE001
+        return UNDECODABLE_HEADER
 
 
 def parse_date_header(value: str | None) -> datetime | None:
@@ -486,7 +559,9 @@ def parse_mail(raw: bytes) -> ParsedMail:
         return ParsedMail(kind="OTHER")
 
     subject = decoded_header(msg, "Subject")
-    parsed = ParsedMail(kind=classify_subject(subject))
+    parsed = ParsedMail(kind=classify_subject(subject),
+                        undecodable_header=is_undecodable_header(subject)
+                        or is_undecodable_header(decoded_header(msg, "From")))
     if parsed.kind == "OTHER":
         return parsed
 
@@ -1107,6 +1182,8 @@ def _empty_counts() -> dict[str, Any]:
         "payslips_inserted": 0,
         # Task 078: how many stored items had a report field that could not be parsed (count only).
         "unparsed_fields": 0,
+        # Task 081: mails whose Subject/From bytes could not be read at all (count only, no header value).
+        "undecodable_header": 0,
         "by_kind": {k: 0 for k in STORE_KINDS},
         "by_parse_status": {k: 0 for k in PARSE_STATUSES},
         "payslip_by_parse_status": {k: 0 for k in PARSE_STATUSES},
@@ -1181,6 +1258,10 @@ async def _poll_work(db: AsyncSession, source: MailSource, *, folder: str, sende
         raws = source.fetch_many(body_uids) if body_uids else []
         for uid_bytes, raw in zip(body_uids, raws):
             parsed = parse_mail(raw)
+            if parsed.undecodable_header:
+                # Task 081: a counted skip instead of a silent one. Storage is then decided by the rules
+                # below, unchanged: the existing 068/071 rule for an unreadable mail is what applies.
+                counts["undecodable_header"] += 1
             if parsed.kind not in STORE_KINDS:
                 counts["other"] += 1
                 continue
@@ -1256,6 +1337,8 @@ def dry_run(source: MailSource, *, folder: str, sender: str) -> dict[str, Any]:
         raws = source.fetch_many(body_uids) if body_uids else []
         for raw in raws:
             parsed = parse_mail(raw)
+            if parsed.undecodable_header:
+                counts["undecodable_header"] += 1
             if parsed.kind not in STORE_KINDS:
                 counts["other"] += 1
                 continue
@@ -1985,7 +2068,7 @@ async def pilot_history(source: MailSource, session_factory: Callable[[], AsyncS
     raw_by_uid = {uid.decode(): raw for uid, raw in zip(body_uids, raws)}
     result: dict[str, Any] = {"folder_exists": exists, "uidvalidity": uidvalidity, "from_sender": len(uids),
                               "scanned": 0, "stored": 0, "already": 0, "discarded": 0, "payslips": 0,
-                              "notify": None, "payslip_notify": None}
+                              "undecodable_header": 0, "notify": None, "payslip_notify": None}
 
     async with session_factory() as db:
         if not await _try_lock(db):
@@ -2021,6 +2104,8 @@ async def pilot_history(source: MailSource, session_factory: Callable[[], AsyncS
                     continue
                 parsed = parse_mail(raw)
                 result["scanned"] += 1
+                if parsed.undecodable_header:
+                    result["undecodable_header"] += 1
                 if not pilot_involves(parsed, allowlist):
                     result["discarded"] += 1
                     continue
@@ -2061,6 +2146,7 @@ def _print_summary(counts: dict[str, Any]) -> None:
     print("  processed:", counts.get("processed"), "inserted:", counts.get("inserted"),
           "other:", counts.get("other"))
     print("  unparsed_fields:", counts.get("unparsed_fields", 0))
+    print("  undecodable_header:", counts.get("undecodable_header", 0))
     print("  by_kind:", counts.get("by_kind"))
     print("  by_parse_status:", counts.get("by_parse_status"))
     if counts.get("payslips"):
@@ -2097,6 +2183,7 @@ def _print_pilot_summary(result: dict[str, Any]) -> None:
     print("  scanned:", result.get("scanned"), "stored:", result.get("stored"),
           "already:", result.get("already"), "discarded:", result.get("discarded"),
           "payslips:", result.get("payslips"))
+    print("  undecodable_header:", result.get("undecodable_header", 0))
     if result.get("notify"):
         _print_notify_summary(result["notify"])
     if result.get("payslip_notify"):
