@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 from typing import List
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -26,6 +27,23 @@ DEFAULT_SESSION_MAX_AGE_MINUTES = 60
 def flag_is_on(value: str | None) -> bool:
     """True only for an explicit yes (case-insensitive); anything else is off."""
     return isinstance(value, str) and value.strip().lower() in TRUTHY_FLAG_VALUES
+
+
+def leading_int(value: str | None, fallback: int) -> int:
+    """The first integer in `value` (so `143  # comment` still works), else `fallback`.
+
+    The two numeric mailbox settings are declared as strings and parsed through this helper for the
+    same reason `PHOTO_MAX_BYTES` is a string: a typo in `.env` must degrade to the documented default
+    instead of stopping the app from starting.
+    """
+    if isinstance(value, str):
+        match = re.search(r"-?\d+", value)
+        if match:
+            try:
+                return int(match.group(0))
+            except ValueError:
+                pass
+    return fallback
 
 
 class Settings(BaseSettings):
@@ -90,6 +108,42 @@ class Settings(BaseSettings):
     # one warning instead of stopping the app from starting (see photo_storage.resolve_max_bytes).
     PHOTO_STORAGE_DIR: str = DEFAULT_PHOTO_STORAGE_DIR
     PHOTO_MAX_BYTES: str = str(DEFAULT_PHOTO_MAX_BYTES)
+
+    # ── Bplus e-leave mailbox poller (task 068) ───────────────────────────────
+    # Infrastructure settings for the standalone poller (`python -m app.leave_mail_poller`); not
+    # editable from the admin web UI. `LEAVE_MAIL_IMAP_PORT` and `LEAVE_MAIL_BACKFILL_DAYS` are
+    # strings on purpose — a bad value degrades to the default (see `leading_int`), it never stops the
+    # app from starting. `LEAVE_MAIL_ALLOW_PLAINTEXT` is required true before a `none` login is allowed.
+    LEAVE_MAIL_IMAP_HOST: str | None = None
+    LEAVE_MAIL_IMAP_PORT: str = "143"
+    LEAVE_MAIL_IMAP_SECURITY: str = "ssl"        # ssl | starttls | none
+    LEAVE_MAIL_USER: str | None = None
+    LEAVE_MAIL_PASSWORD: str | None = None
+    LEAVE_MAIL_FOLDER: str = "INBOX"
+    LEAVE_MAIL_SENDER: str | None = None
+    LEAVE_MAIL_ALLOW_PLAINTEXT: str = "false"
+    LEAVE_MAIL_BACKFILL_DAYS: str = "30"
+
+    @property
+    def leave_mail_port(self) -> int:
+        """IMAP port; a junk value falls back to 143."""
+        return leading_int(self.LEAVE_MAIL_IMAP_PORT, 143)
+
+    @property
+    def leave_mail_backfill_days(self) -> int:
+        """Days of history imported on the first run / after a UIDVALIDITY change (never negative)."""
+        return max(0, leading_int(self.LEAVE_MAIL_BACKFILL_DAYS, 30))
+
+    @property
+    def leave_mail_allow_plaintext(self) -> bool:
+        """True only when the operator explicitly allows a plaintext (`security=none`) login."""
+        return flag_is_on(self.LEAVE_MAIL_ALLOW_PLAINTEXT)
+
+    @property
+    def leave_mail_security(self) -> str:
+        """One of `ssl` | `starttls` | `none`; anything unrecognised falls back to the safe `ssl`."""
+        value = (self.LEAVE_MAIL_IMAP_SECURITY or "").strip().lower()
+        return value if value in {"ssl", "starttls", "none"} else "ssl"
 
     @property
     def session_max_renewals(self) -> int:

@@ -1,7 +1,7 @@
 import uuid
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
-from sqlalchemy import String, Boolean, Date, DateTime, Text, Time, Integer, Numeric, ForeignKey, JSON, Index
+from sqlalchemy import String, Boolean, Date, DateTime, Text, Time, Integer, Numeric, ForeignKey, JSON, Index, BigInteger
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database import Base
@@ -353,4 +353,63 @@ class NewsItem(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now, onupdate=_utc_now)
     created_by: Mapped[str | None] = mapped_column(String, nullable=True)
     updated_by: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
+# ─── Leave e-mail intake (task 068) ───────────────────────────────────────────
+
+class LeaveMailItem(Base):
+    """One parsed Bplus e-leave notice (task 068), written by the standalone poller `leave_mail_poller`.
+
+    One row per distinct e-mail (`message_id` is UNIQUE; when a mail has no `Message-ID` the poller
+    synthesises `imap:<folder>:<uidvalidity>:<uid>`, so a re-run is still idempotent). The row keeps
+    only what a later task needs to display: the employee, the document number, the leave window, the
+    coded leave type, and — for a RESULT — the endorsee and the status text.
+
+    `หมายเหตุ Remark` is **never stored** (it can carry a medical reason; Chat AI default for the PDPA
+    risk) and neither is the raw e-mail nor any attachment. `link_url` is the e-Leave button link kept
+    for later display only — the server never requests it. Timestamps are timestamptz.
+    """
+
+    __tablename__ = "leave_mail_items"
+    __table_args__ = (
+        Index("ix_leave_mail_items_kind_date_from", "kind", "date_from"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    message_id: Mapped[str] = mapped_column(String(998), unique=True)
+    imap_uid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    uidvalidity: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    mail_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    kind: Mapped[str] = mapped_column(String(16))
+    employee_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    employee_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    document_no: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    leave_type_text: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    date_from: Mapped[date | None] = mapped_column(Date, nullable=True)
+    date_to: Mapped[date | None] = mapped_column(Date, nullable=True)
+    time_from: Mapped[time | None] = mapped_column(Time, nullable=True)
+    time_to: Mapped[time | None] = mapped_column(Time, nullable=True)
+    qty_text: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    approver_employee_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    endorsee_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    result_status_text: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    approve_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    link_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    parse_status: Mapped[str] = mapped_column(String(12), default="OK")
+    parse_note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)
+
+
+class LeaveMailState(Base):
+    """Per-folder poller progress (task 068): the last processed UID, its `UIDVALIDITY` and the last
+    run's count-only summary. One row per folder; the poller creates it on first sight."""
+
+    __tablename__ = "leave_mail_state"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    folder: Mapped[str] = mapped_column(String(200), unique=True)
+    uidvalidity: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_uid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_counts: Mapped[dict] = mapped_column(JSONB, default=dict)
 

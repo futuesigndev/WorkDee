@@ -845,4 +845,80 @@ logout / ลบผู้ใช้ / ปิดใช้งาน / ครบโ�
 
 ---
 
+## 15. ตัวอ่านเมลใบลา (Bplus e-leave) — งาน 068
+
+สคริปต์เดี่ยวที่อ่านกล่องเมลที่ WorkDee กำหนดไว้ **read-only** แล้วเก็บรายการใบลาลงตาราง
+`leave_mail_items` เป็นงานหนึ่งรอบ (ไม่ใช่ service ที่ค้างอยู่ ไม่ใช้ FastAPI ไม่ใช้คิว) รันทุก 5 นาที
+ด้วย systemd timer หรือ cron
+
+```bash
+# รันจากโฟลเดอร์ backend ด้วย python ของ venv
+/opt/workdee/backend/.venv/bin/python -m app.leave_mail_poller            # อ่านจริง + เขียน DB
+/opt/workdee/backend/.venv/bin/python -m app.leave_mail_poller --dry-run  # อ่านอย่างเดียว พิมพ์แค่ตัวเลข ไม่เขียน DB
+```
+
+- **exit code:** `0` = ปกติ (รวมถึง "ไม่มีเมลใหม่" และ "มีรอบอื่นทำงานอยู่"), `2` = ตั้งค่าไม่ครบ/ปฏิเสธ plaintext, `3` = ต่อหรือล็อกอินไม่ได้
+- **log:** stdout/stderr เป็น "จำนวน" เท่านั้น (ไม่มีชื่อ รหัสพนักงาน เหตุผล หรือลิงก์) — ใต้ systemd ดูด้วย `journalctl -u workdee-leave-mail`
+- **โหมด plaintext:** ถ้า `LEAVE_MAIL_IMAP_SECURITY=none` ตัวอ่านจะ**ปฏิเสธไม่ล็อกอิน** จนกว่าจะตั้ง `LEAVE_MAIL_ALLOW_PLAINTEXT=true` และเมื่อล็อกอินจะ log คำเตือน 1 บรรทัดต่อรอบ — **ไม่มีการปิดการตรวจ certificate จากค่าใด ๆ**
+- **ความคืบหน้า:** เก็บ UID ล่าสุดกับ `UIDVALIDITY` ของโฟลเดอร์ไว้ใน DB (`leave_mail_state`); ถ้า `UIDVALIDITY` เปลี่ยน จะสแกนใหม่เฉพาะภายใน `LEAVE_MAIL_BACKFILL_DAYS` วัน และกันซ้ำด้วย `message_id` (unique)
+- **ยังไม่ติดตั้งอะไรบนเครื่องใด ๆ** — ตัวอย่างด้านล่างให้ผู้ดูแลระบบเป็นคนติดตั้งเอง
+
+### 15.1 ค่าที่ต้องตั้ง (`backend/.env`)
+
+| ค่า | ความหมาย |
+|---|---|
+| `LEAVE_MAIL_IMAP_HOST` | โฮสต์ IMAP ของกล่องรับ |
+| `LEAVE_MAIL_IMAP_PORT` | พอร์ต (default `143`) |
+| `LEAVE_MAIL_IMAP_SECURITY` | `ssl` \| `starttls` \| `none` |
+| `LEAVE_MAIL_USER` / `LEAVE_MAIL_PASSWORD` | บัญชีของกล่องรับ |
+| `LEAVE_MAIL_FOLDER` | โฟลเดอร์ (default `INBOX`) |
+| `LEAVE_MAIL_SENDER` | ที่อยู่ผู้ส่งเต็มที่ใช้กรอง (`HEADER From`) |
+| `LEAVE_MAIL_ALLOW_PLAINTEXT` | ต้องเป็น `true` ก่อนอนุญาต `security=none` (default `false`) |
+| `LEAVE_MAIL_BACKFILL_DAYS` | จำนวนวันย้อนหลังที่นำเข้าเมื่อรันครั้งแรก/หลัง `UIDVALIDITY` เปลี่ยน (default `30`) |
+
+### 15.2 ตัวอย่าง systemd (ทุก 5 นาที)
+
+```ini
+# /etc/systemd/system/workdee-leave-mail.service
+[Unit]
+Description=WorkDee — อ่านเมลใบลา (Bplus e-leave) หนึ่งรอบ
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=www-data
+WorkingDirectory=/opt/workdee/backend
+ExecStart=/opt/workdee/backend/.venv/bin/python -m app.leave_mail_poller
+StandardOutput=journal
+StandardError=journal
+```
+
+```ini
+# /etc/systemd/system/workdee-leave-mail.timer
+[Unit]
+Description=เรียกตัวอ่านเมลใบลาทุก 5 นาที
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=workdee-leave-mail.service
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+systemctl daemon-reload
+systemctl enable --now workdee-leave-mail.timer
+journalctl -u workdee-leave-mail -n 40 --no-pager   # ดู log (ตัวเลขเท่านั้น)
+```
+
+### 15.3 ตัวอย่าง cron (ทางเลือก)
+
+```cron
+*/5 * * * * cd /opt/workdee/backend && ./.venv/bin/python -m app.leave_mail_poller >> /var/log/workdee-leave-mail.log 2>&1
+```
+
+---
+
 *Last updated: 2026-09-30 | FutureSign Corporate Template v1.x*
